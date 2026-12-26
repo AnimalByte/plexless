@@ -404,125 +404,6 @@ impl DemuxArgs {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn byte_sizes_accept_auto_and_binary_suffixes() {
-        assert_eq!(parse_byte_size("auto"), Ok(ByteSizeSetting::Auto));
-        assert_eq!(
-            parse_byte_size("256K"),
-            Ok(ByteSizeSetting::Bytes(256 * 1024))
-        );
-        assert_eq!(
-            parse_byte_size("1MiB"),
-            Ok(ByteSizeSetting::Bytes(1024 * 1024))
-        );
-        assert_eq!(
-            parse_byte_size("2G"),
-            Ok(ByteSizeSetting::Bytes(2 * 1024 * 1024 * 1024))
-        );
-        assert!(parse_byte_size("18446744073709551615G").is_err());
-        assert!(parse_byte_size("12XB").is_err());
-        assert!(parse_byte_size("0").is_err());
-    }
-
-    #[test]
-    fn low_sample_fraction_is_bounded() {
-        assert_eq!(parse_fraction("0.05"), Ok(0.05));
-        assert!(parse_fraction("-0.1").is_err());
-        assert!(parse_fraction("1.1").is_err());
-    }
-
-    fn demux_from(arguments: &[&str]) -> DemuxArgs {
-        let cli = Cli::try_parse_from(arguments).unwrap();
-        match cli.command {
-            Command::Demux(args) => args,
-            Command::Trim(_) => panic!("expected demux"),
-        }
-    }
-
-    #[test]
-    fn fastq_cli_does_not_require_new_cram_options() {
-        let args = demux_from(&[
-            "plexless",
-            "demux",
-            "--reads",
-            "reads.fastq.gz",
-            "--structure",
-            "R1_4A",
-            "--barcodes",
-            "barcodes.tsv",
-            "--samples",
-            "samples.tsv",
-            "--output",
-            "out",
-        ]);
-        assert_eq!(args.output_format, None);
-        assert_eq!(args.read_mode, None);
-        assert!(args.validate().is_ok());
-    }
-
-    #[test]
-    fn cram_cli_requires_explicit_mode_and_output_format() {
-        let args = demux_from(&[
-            "plexless",
-            "demux",
-            "--cram",
-            "reads.cram",
-            "--structure",
-            "R1_4A",
-            "--barcodes",
-            "barcodes.tsv",
-            "--samples",
-            "samples.tsv",
-            "--output",
-            "out",
-        ]);
-        assert!(args.validate().unwrap_err().contains("--read-mode"));
-
-        let args = demux_from(&[
-            "plexless",
-            "demux",
-            "--cram",
-            "reads.cram",
-            "--read-mode",
-            "single",
-            "--structure",
-            "R1_4A",
-            "--barcodes",
-            "barcodes.tsv",
-            "--samples",
-            "samples.tsv",
-            "--output",
-            "out",
-        ]);
-        assert!(args.validate().unwrap_err().contains("--output-format"));
-    }
-
-    #[test]
-    fn output_format_cannot_enable_fastq_to_cram() {
-        let args = demux_from(&[
-            "plexless",
-            "demux",
-            "--reads",
-            "reads.fastq.gz",
-            "--structure",
-            "R1_4A",
-            "--output-format",
-            "cram",
-            "--barcodes",
-            "barcodes.tsv",
-            "--samples",
-            "samples.tsv",
-            "--output",
-            "out",
-        ]);
-        assert!(args.validate().unwrap_err().contains("FASTQ to CRAM"));
-    }
-}
-
 // Shared, opt-in preprocessing controls. Quality scores are Phred+33.
 #[derive(Args, Debug, Clone)]
 pub struct PreprocessingArgs {
@@ -804,5 +685,124 @@ impl TrimArgs {
             write_unassigned: false,
             low_sample_fraction: 0.05,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_sizes_accept_auto_and_binary_suffixes() {
+        assert_eq!(parse_byte_size("auto"), Ok(ByteSizeSetting::Auto));
+        assert_eq!(
+            parse_byte_size("256K"),
+            Ok(ByteSizeSetting::Bytes(256 * 1024))
+        );
+        assert_eq!(
+            parse_byte_size("1MiB"),
+            Ok(ByteSizeSetting::Bytes(1024 * 1024))
+        );
+        assert_eq!(
+            parse_byte_size("2G"),
+            Ok(ByteSizeSetting::Bytes(2 * 1024 * 1024 * 1024))
+        );
+        assert!(parse_byte_size("18446744073709551615G").is_err());
+        assert!(parse_byte_size("12XB").is_err());
+        assert!(parse_byte_size("0").is_err());
+    }
+
+    #[test]
+    fn low_sample_fraction_is_bounded() {
+        assert_eq!(parse_fraction("0.05"), Ok(0.05));
+        assert!(parse_fraction("-0.1").is_err());
+        assert!(parse_fraction("1.1").is_err());
+    }
+
+    fn demux_from(arguments: &[&str]) -> DemuxArgs {
+        let cli = Cli::try_parse_from(arguments).unwrap();
+        match cli.command {
+            Command::Demux(args) => args,
+            Command::Trim(_) => panic!("expected demux"),
+        }
+    }
+
+    #[test]
+    fn fastq_cli_does_not_require_new_cram_options() {
+        let args = demux_from(&[
+            "plexless",
+            "demux",
+            "--reads",
+            "reads.fastq.gz",
+            "--structure",
+            "R1_4A",
+            "--barcodes",
+            "barcodes.tsv",
+            "--samples",
+            "samples.tsv",
+            "--output",
+            "out",
+        ]);
+        assert_eq!(args.output_format, None);
+        assert_eq!(args.read_mode, None);
+        assert!(args.validate().is_ok());
+    }
+
+    #[test]
+    fn cram_cli_requires_explicit_mode_and_output_format() {
+        let args = demux_from(&[
+            "plexless",
+            "demux",
+            "--cram",
+            "reads.cram",
+            "--structure",
+            "R1_4A",
+            "--barcodes",
+            "barcodes.tsv",
+            "--samples",
+            "samples.tsv",
+            "--output",
+            "out",
+        ]);
+        assert!(args.validate().unwrap_err().contains("--read-mode"));
+
+        let args = demux_from(&[
+            "plexless",
+            "demux",
+            "--cram",
+            "reads.cram",
+            "--read-mode",
+            "single",
+            "--structure",
+            "R1_4A",
+            "--barcodes",
+            "barcodes.tsv",
+            "--samples",
+            "samples.tsv",
+            "--output",
+            "out",
+        ]);
+        assert!(args.validate().unwrap_err().contains("--output-format"));
+    }
+
+    #[test]
+    fn output_format_cannot_enable_fastq_to_cram() {
+        let args = demux_from(&[
+            "plexless",
+            "demux",
+            "--reads",
+            "reads.fastq.gz",
+            "--structure",
+            "R1_4A",
+            "--output-format",
+            "cram",
+            "--barcodes",
+            "barcodes.tsv",
+            "--samples",
+            "samples.tsv",
+            "--output",
+            "out",
+        ]);
+        assert!(args.validate().unwrap_err().contains("FASTQ to CRAM"));
     }
 }
