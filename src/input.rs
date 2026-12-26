@@ -4,6 +4,17 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::{DemuxArgs, OutputFormat, ReadMode};
 
+/// How FASTQ input is compressed. Ordered so that `max` describes several files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum GzipInput {
+    None,
+    /// Every gzip file is BGZF: small independent blocks that cost little
+    /// extra CPU time to decompress in parallel.
+    Blocks,
+    /// At least one file is an ordinary gzip stream.
+    Stream,
+}
+
 #[derive(Debug)]
 pub(crate) enum InputFiles {
     Single(PathBuf),
@@ -36,10 +47,10 @@ impl InputSource {
         }
     }
 
-    pub(crate) fn has_gzip(&self) -> Result<bool, String> {
+    pub(crate) fn gzip(&self) -> Result<GzipInput, String> {
         match self {
-            Self::Fastq(files) => files.has_gzip(),
-            Self::Cram { .. } => Ok(false),
+            Self::Fastq(files) => files.gzip(),
+            Self::Cram { .. } => Ok(GzipInput::None),
         }
     }
 }
@@ -49,10 +60,10 @@ impl InputFiles {
         matches!(self, Self::Paired { .. } | Self::Interleaved(_))
     }
 
-    pub(crate) fn has_gzip(&self) -> Result<bool, String> {
+    pub(crate) fn gzip(&self) -> Result<GzipInput, String> {
         match self {
-            Self::Single(path) | Self::Interleaved(path) => is_gzip_file(path),
-            Self::Paired { r1, r2 } => Ok(is_gzip_file(r1)? || is_gzip_file(r2)?),
+            Self::Single(path) | Self::Interleaved(path) => gzip_kind(path),
+            Self::Paired { r1, r2 } => Ok(gzip_kind(r1)?.max(gzip_kind(r2)?)),
         }
     }
 }
@@ -106,15 +117,62 @@ fn validate_input_path(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn is_gzip_file(path: &Path) -> Result<bool, String> {
-    if path == Path::new("-") {
-        return Ok(false);
-    }
-    let mut file = fs::File::open(path)
-        .map_err(|e| format!("Could not inspect input '{}': {e}", path.display()))?;
-    let mut magic = [0u8; 2];
-    let read = file
-        .read(&mut magic)
-        .map_err(|e| format!("Could not inspect input '{}': {e}", path.display()))?;
+    Ok(gzip_kind(path)? != GzipInput::None)
+}
 
-    Ok(read == magic.len() && magic == [0x1f, 0x8b])
+fn gzip_kind(path: &Path) -> Result<GzipInput, String> {
+    if path == Path::new("-") {
+        return Ok(GzipInput::None);
+    }
+    let mut header = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(BGZF_HEADER_LEN).read_to_end(&mut header))
+        .map_err(|e| format!("Could not inspect input '{}': {e}", path.display()))?;
+    Ok(classify_gzip(&header))
+}
+
+const BGZF_HEADER_LEN: u64 = 18;
+
+/// BGZF writers put a two-byte `BC` field first in the gzip extra data.
+fn classify_gzip(header: &[u8]) -> GzipInput {
+    if !header.starts_with(&[0x1f, 0x8b]) {
+        GzipInput::None
+    } else if header.len() as u64 == BGZF_HEADER_LEN
+        && header[3] & 4 != 0
+        && header[12..16] == [b'B', b'C', 2, 0]
+    {
+        GzipInput::Blocks
+    } else {
+        GzipInput::Stream
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BGZF: [u8; 18] = [
+        0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 6, 0, b'B', b'C', 2, 0, 0x1b, 0,
+    ];
+
+    #[test]
+    fn gzip_headers_are_classified() {
+        assert_eq!(classify_gzip(&BGZF), GzipInput::Blocks);
+        // Too short, no extra data, and an unrelated extra field.
+        assert_eq!(classify_gzip(&BGZF[..17]), GzipInput::Stream);
+        let mut ordinary = BGZF;
+        ordinary[3] = 0;
+        assert_eq!(classify_gzip(&ordinary), GzipInput::Stream);
+        let mut unrelated = BGZF;
+        unrelated[12] = b'X';
+        assert_eq!(classify_gzip(&unrelated), GzipInput::Stream);
+        assert_eq!(classify_gzip(b"@read1\nACGT\n+\nIIII\n"), GzipInput::None);
+        assert_eq!(classify_gzip(b""), GzipInput::None);
+    }
+
+    #[test]
+    fn one_ordinary_gzip_mate_decides_for_the_pair() {
+        assert_eq!(GzipInput::Blocks.max(GzipInput::Stream), GzipInput::Stream);
+        assert_eq!(GzipInput::Blocks.max(GzipInput::None), GzipInput::Blocks);
+    }
 }
