@@ -57,7 +57,7 @@ impl ThreadPlan {
         // so it needs threads that the workers can spare; BGZF blocks cost
         // little extra. Two files already decompress side by side in their
         // parser threads. The smallest budgets are where parallel decoding
-        // stopped slowing down any tested input on an i7-13700K.
+        // stopped slowing down tested runs of over a second on an i7-13700K.
         let (desired_input, smallest_budget) = match (paired, gzip) {
             (true, GzipInput::Blocks) => (shared_slots / 4, 16),
             (true, _) => (shared_slots / 3, 24),

@@ -67,8 +67,8 @@ each file in parallel:
 BGZF is gzip made of small independent blocks, as written by `bgzip`. It decodes
 in parallel for little extra CPU time, so it starts earlier; both files of a
 pair must use it. Decoding an ordinary gzip stream in parallel costs about 30%
-more CPU time in total and up to about 600 MiB of memory, and saves nothing on
-runs of a second or less.
+more CPU time in total and up to about 600 MiB of memory. It can slow down very
+short runs: one took 0.54 instead of 0.49 s.
 
 On 39.4 million real read pairs (32 + 72 bases, 383 samples) on the i7-13700K,
 parallel decoding took 24 threads from 8.9 to 6.9 s with ordinary gzip, and from
