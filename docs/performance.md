@@ -72,7 +72,7 @@ short runs: one took 0.54 instead of 0.49 s.
 
 On 39.4 million real read pairs (32 + 72 bases, 383 samples) on the i7-13700K,
 parallel decoding took 24 threads from 8.9 to 6.9 s with ordinary gzip, and from
-9.6 to 5.4 s with BGZF.
+9.6 to 5.4 s with BGZF, at compression level 2.
 
 Startup logs the requested and selected mode. In parallel runs, `direct`
 compresses each batch's populated sample buffers with low coordination overhead;
@@ -95,6 +95,11 @@ record order without globally ordering unrelated outputs. When the worker budget
 is too small to reserve a dedicated accumulator beside two shared workers,
 ordering and accumulation remain combined. The accumulator is a single thread, so
 it bounds buffered throughput once enough shared workers are available.
+
+FASTQ output defaults to `--compression-level 3`. Compared with level 2, files of
+real reads were 7% smaller for 3 to 5% more time, and files of synthetic reads 5%
+smaller for up to 16% more time. Use level 2 when speed matters more than size.
+CRAM output defaults to level 2, because level 3 did not make its files smaller.
 
 The accumulator memory budget is a pressure limit, not a preallocation. Auto
 sizing reserves a conservative part of currently available memory, capped at
@@ -120,8 +125,8 @@ thread. The exact allocation is logged; see the
 [CRAM thread table](cram.md#implementation-and-native-requirements).
 
 These wall times are from the i7-13700K, compared with v0.7.0 before these
-changes. The inputs hold four samples and 937,500 read pairs or 1,000,000
-single-end reads.
+changes, both at compression level 2. The inputs hold four samples and 937,500
+read pairs or 1,000,000 single-end reads.
 
 | Input and output | Reads | 4 threads | 8 threads | 24 threads |
 | --- | --- | ---: | ---: | ---: |

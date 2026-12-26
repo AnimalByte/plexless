@@ -247,10 +247,12 @@ pub struct DemuxArgs {
     #[arg(help_heading = "Output", display_order = 100, value_name = "DIR")]
     pub output: PathBuf,
 
-    /// Gzip compression level (0-9)
+    /// Compression level (0-9); CRAM output defaults to 2
+    // Level 3 makes CRAM files no smaller.
     #[arg(
         long,
-        default_value_t = 2,
+        default_value_t = 3,
+        default_value_if("output_format", "cram", "2"),
         value_parser = clap::value_parser!(u32).range(0..=9)
     )]
     #[arg(help_heading = "Output", display_order = 101, hide_short_help = true)]
@@ -609,7 +611,7 @@ pub struct TrimArgs {
     #[arg(help_heading = "Output", display_order = 100, value_name = "DIR")]
     pub output: PathBuf,
     /// Gzip compression level (0-9)
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(0..=9))]
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(0..=9))]
     #[arg(help_heading = "Output", display_order = 101, hide_short_help = true)]
     pub compression_level: u32,
     /// Full adapter mismatch budget; the 12-16-base anchor must remain exact
@@ -746,6 +748,35 @@ mod tests {
         assert_eq!(args.output_format, None);
         assert_eq!(args.read_mode, None);
         assert!(args.validate().is_ok());
+    }
+
+    #[test]
+    fn default_compression_level_depends_on_the_output_format() {
+        let level = |extra: &[&str]| {
+            let mut arguments = vec![
+                "plexless",
+                "demux",
+                "--barcodes",
+                "barcodes.tsv",
+                "--samples",
+                "samples.tsv",
+                "--structure",
+                "R1_4A",
+                "--output",
+                "out",
+            ];
+            arguments.extend_from_slice(extra);
+            demux_from(&arguments).compression_level
+        };
+        let cram = ["--cram", "in.cram", "--read-mode", "single"];
+        let to = |format| [&cram[..], &["--output-format", format]].concat();
+        assert_eq!(level(&["--reads", "reads.fastq"]), 3);
+        assert_eq!(level(&to("fastq")), 3);
+        assert_eq!(level(&to("cram")), 2);
+        assert_eq!(
+            level(&[&to("cram")[..], &["--compression-level", "5"]].concat()),
+            5
+        );
     }
 
     #[test]
