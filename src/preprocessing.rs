@@ -647,12 +647,9 @@ impl PreprocessingMetrics {
             if self.merged_stats.reads > 0 {
                 crate::demux::write_stats_row(&mut file, "Merged", &self.merged_stats)?;
             }
-            for mate in 0..if paired { 2 } else { 1 } {
-                crate::demux::write_stats_row(
-                    &mut file,
-                    &format!("R{}", mate + 1),
-                    &self.after[mate],
-                )?;
+            let mates = if paired { 2 } else { 1 };
+            for (mate, stats) in self.after.iter().enumerate().take(mates) {
+                crate::demux::write_stats_row(&mut file, &format!("R{}", mate + 1), stats)?;
             }
         }
         Ok(())
