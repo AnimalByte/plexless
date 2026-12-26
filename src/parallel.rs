@@ -372,6 +372,7 @@ struct CompressionWorkerTelemetry {
     receive_wait_ns: AtomicU64,
     ready_queue_wait_ns: AtomicU64,
     busy_ns: AtomicU64,
+    routing_ns: AtomicU64,
     send_ns: AtomicU64,
 }
 
@@ -382,6 +383,7 @@ impl CompressionWorkerTelemetry {
             receive_wait_ns: AtomicU64::new(0),
             ready_queue_wait_ns: AtomicU64::new(0),
             busy_ns: AtomicU64::new(0),
+            routing_ns: AtomicU64::new(0),
             send_ns: AtomicU64::new(0),
         }
     }
@@ -505,7 +507,13 @@ impl BufferedTelemetry {
             .iter()
             .map(|worker| worker.send_ns.load(Ordering::Relaxed))
             .sum();
-        let worker_observed_ns = worker_wait_ns.saturating_add(worker_busy_ns).max(1);
+        let worker_routing_ns: u64 = self
+            .workers
+            .iter()
+            .map(|worker| worker.routing_ns.load(Ordering::Relaxed))
+            .sum();
+        let worker_active_ns = worker_busy_ns.saturating_add(worker_routing_ns);
+        let worker_observed_ns = worker_wait_ns.saturating_add(worker_active_ns).max(1);
         let pressure_destinations = aggregation
             .pressure_by_destination
             .iter()
@@ -612,13 +620,14 @@ impl BufferedTelemetry {
         report_queue_telemetry("compression", &compression_queue);
         report_queue_telemetry("completed", &completed_queue);
         eprintln!(
-            "Buffered telemetry compression-workers: jobs={} busy_s={:.6} receive_wait_s={:.6} ready_queue_wait_s={:.6} send_s={:.6} busy_percent={:.3} idle_percent={:.3}",
+            "Buffered telemetry compression-workers: jobs={} busy_s={:.6} routing_s={:.6} receive_wait_s={:.6} ready_queue_wait_s={:.6} send_s={:.6} busy_percent={:.3} idle_percent={:.3}",
             worker_jobs,
             worker_busy_ns as f64 / 1e9,
+            worker_routing_ns as f64 / 1e9,
             worker_wait_ns as f64 / 1e9,
             worker_queue_wait_ns as f64 / 1e9,
             worker_send_ns as f64 / 1e9,
-            worker_busy_ns as f64 * 100.0 / worker_observed_ns as f64,
+            worker_active_ns as f64 * 100.0 / worker_observed_ns as f64,
             worker_wait_ns as f64 * 100.0 / worker_observed_ns as f64,
         );
         eprintln!(
@@ -1679,20 +1688,15 @@ fn split_worker_slots(total: usize) -> (usize, usize) {
     (demux, total - demux)
 }
 
-fn dedicated_accumulator_worker_slots(total: usize) -> Result<(usize, usize), String> {
-    let (initial_demux, initial_compression) = split_worker_slots(total);
-    let demux_available = initial_demux.saturating_sub(1);
-    let from_demux = 1.min(demux_available);
-    let from_compression = 1 - from_demux;
-    if from_compression >= initial_compression {
-        return Err(format!(
-            "A dedicated accumulator does not fit within {total} buffered worker slots while retaining one routing and one compression worker"
-        ));
-    }
-    Ok((
-        initial_demux - from_demux,
-        initial_compression - from_compression,
-    ))
+/// Splits buffered FASTQ worker slots into `(shared_workers, accumulators)`.
+///
+/// Every shared worker can route batches and compress chunks, so the balance
+/// between those stages follows the workload instead of a fixed ratio. One slot
+/// goes to a dedicated accumulator when at least two shared workers remain. The
+/// smallest budgets still run two shared workers, reported as overcommit, since
+/// a single worker would serialize routing and compression.
+fn buffered_fastq_worker_slots(total: usize) -> (usize, usize) {
+    if total >= 3 { (total - 1, 1) } else { (2, 0) }
 }
 
 fn report_thread_allocation(thread_plan: ThreadPlan, output_mode: ResolvedOutputMode) {
@@ -1709,31 +1713,27 @@ fn report_thread_allocation(thread_plan: ThreadPlan, output_mode: ResolvedOutput
             thread_plan.budget_overcommit,
         ),
         ResolvedOutputMode::Buffered => {
-            let worker_threads = thread_plan.initial_worker_threads;
-            let dedicated = dedicated_accumulator_worker_slots(worker_threads).ok();
-            let (demux, compression, accumulator, coordinator) =
-                if let Some((demux, compression)) = dedicated {
-                    (demux, compression, 1, "ordered")
-                } else {
-                    let (demux, compression) = split_worker_slots(worker_threads);
-                    (demux, compression, 0, "ordered+accumulator")
-                };
+            let (shared_workers, accumulator) =
+                buffered_fastq_worker_slots(thread_plan.initial_worker_threads);
+            let coordinator = if accumulator > 0 {
+                "ordered"
+            } else {
+                "ordered+accumulator"
+            };
             let overcommit = thread_plan
                 .parser_threads
                 .saturating_add(thread_plan.initial_input_threads)
-                .saturating_add(demux)
-                .saturating_add(compression)
+                .saturating_add(shared_workers)
                 .saturating_add(accumulator)
                 .saturating_sub(thread_plan.requested_threads)
                 .max(thread_plan.budget_overcommit);
             eprintln!(
-                "Thread allocation: budget={} fastq-parsing={} input-decompression={} demux={} accumulator={} compression={} coordinator={} writer=1 infrastructure-threads=2 overcommit={}",
+                "Thread allocation: budget={} fastq-parsing={} input-decompression={} shared-routing-compression={} accumulator={} coordinator={} writer=1 infrastructure-threads=2 overcommit={}",
                 thread_plan.requested_threads,
                 thread_plan.parser_threads,
                 thread_plan.initial_input_threads,
-                demux,
+                shared_workers,
                 accumulator,
-                compression,
                 coordinator,
                 overcommit,
             );
@@ -2137,10 +2137,6 @@ fn run_cram_output_serial(
 impl StageGates {
     fn new(total: usize, control: PipelineControl) -> Self {
         let (demux, compression) = split_worker_slots(total);
-        Self::new_exact(demux, compression, control)
-    }
-
-    fn new_exact(demux: usize, compression: usize, control: PipelineControl) -> Self {
         Self {
             demux: WorkerGate::new(demux, control.clone()),
             compression: WorkerGate::new(compression, control),
@@ -2453,13 +2449,15 @@ fn run_pipeline(
         .checked_mul(QUEUE_DEPTH_PER_WORKER)
         .ok_or("Worker queue capacity overflow")?
         .clamp(1, MAX_QUEUED_BATCHES);
-    // Buffered FASTQ uses a fixed stage allocation. The accumulator owns one
-    // worker slot when the budget can still retain routing and compression;
-    // smaller budgets combine ordering and accumulation. CRAM-to-FASTQ retains
-    // its established adaptive combined-stage behavior.
-    let fixed_buffered_workers = input_is_fastq;
-    let dedicated_accumulator =
-        input_is_fastq && dedicated_accumulator_worker_slots(worker_threads).is_ok();
+    // Buffered FASTQ shares its workers between routing and compression, whose
+    // relative cost depends on the workload (paired overlap alone multiplies
+    // routing cost several times). CRAM-to-FASTQ retains its established split.
+    let (shared_workers, dedicated_accumulator) = if input_is_fastq {
+        let (shared, accumulators) = buffered_fastq_worker_slots(worker_threads);
+        (shared, accumulators > 0)
+    } else {
+        (0, false)
+    };
     let ready_queue_factor = if input_is_fastq {
         FASTQ_READY_QUEUE_FACTOR
     } else {
@@ -2475,10 +2473,18 @@ fn run_pipeline(
         .ok_or("Compression-ready queue capacity overflow")?;
 
     let (work_tx, work_rx) = bounded::<WorkBatch>(queue_capacity);
-    let (result_tx, result_rx) = bounded::<ProcessedBatch>(queue_capacity);
     let batch_outstanding_limit = queue_capacity
         .checked_mul(2)
         .ok_or("Outstanding batch limit overflow")?;
+    // A shared worker must never block on the result queue: aggregation may be
+    // waiting for that same worker to compress. Every queued result owns a batch
+    // permit, so one slot per permit means the send always has room.
+    let result_queue_capacity = if shared_workers > 0 {
+        batch_outstanding_limit
+    } else {
+        queue_capacity
+    };
+    let (result_tx, result_rx) = bounded::<ProcessedBatch>(result_queue_capacity);
     let (batch_permit_tx, batch_permit_rx) = bounded::<()>(batch_outstanding_limit);
     for _ in 0..batch_outstanding_limit {
         batch_permit_tx
@@ -2509,22 +2515,13 @@ fn run_pipeline(
             compression_queue_capacity, outstanding_limit,
         );
     }
-    let spawned_worker_threads = if fixed_buffered_workers {
-        worker_threads
+    let (demux_headroom, compression_headroom) = if shared_workers > 0 {
+        (0, 0)
     } else {
-        worker_headroom
+        split_worker_slots(worker_headroom)
     };
-    let (demux_headroom, compression_headroom) = if dedicated_accumulator {
-        dedicated_accumulator_worker_slots(spawned_worker_threads)?
-    } else {
-        split_worker_slots(spawned_worker_threads)
-    };
-    let stage_gates = if fixed_buffered_workers {
-        StageGates::new_exact(demux_headroom, compression_headroom, control.clone())
-    } else {
-        StageGates::new(worker_threads, control.clone())
-    };
-    let allocation_controller = if fixed_buffered_workers {
+    let stage_gates = StageGates::new(worker_threads, control.clone());
+    let allocation_controller = if shared_workers > 0 {
         None
     } else {
         thread_plan.adaptive_allocation().map(|allocation| {
@@ -2547,13 +2544,13 @@ fn run_pipeline(
     };
     let buffered_telemetry = if validation_switch_enabled(BUFFERED_TELEMETRY_ENV) {
         Some(BufferedTelemetry::new(
-            queue_capacity,
+            result_queue_capacity,
             compression_queue_capacity,
             queue_capacity,
             outstanding_limit,
             output_policy.memory_budget,
             expected_streams,
-            compression_headroom,
+            shared_workers + compression_headroom,
         ))
     } else {
         None
@@ -2595,6 +2592,36 @@ fn run_pipeline(
                                 &sender,
                                 compression_level,
                                 gate,
+                                &worker_control,
+                                worker_telemetry.as_deref(),
+                            )
+                        },
+                    )
+                }));
+            }
+
+            let mut shared_handles = Vec::with_capacity(shared_workers);
+            for worker_index in 0..shared_workers {
+                let work_receiver = work_rx.clone();
+                let result_sender = result_tx.clone();
+                let compression_receiver = compression_rx.clone();
+                let compressed_sender = compressed_tx.clone();
+                let worker_state = &state;
+                let worker_control = control.clone();
+                let worker_telemetry = buffered_telemetry.clone();
+                shared_handles.push(scope.spawn(move || {
+                    stage_boundary(
+                        &worker_control,
+                        &format!("Routing/compression worker {worker_index}"),
+                        || {
+                            shared_worker_loop(
+                                worker_index,
+                                &work_receiver,
+                                result_sender,
+                                &compression_receiver,
+                                &compressed_sender,
+                                worker_state,
+                                compression_level,
                                 &worker_control,
                                 worker_telemetry.as_deref(),
                             )
@@ -2730,11 +2757,9 @@ fn run_pipeline(
 
             let gate_result = if control.is_cancelled() {
                 Err(control.root_error())
-            } else if fixed_buffered_workers {
-                Ok(())
             } else {
                 stage_boundary(&control, "Worker gate finalization", || {
-                    stage_gates.set_total(spawned_worker_threads)
+                    stage_gates.set_total(worker_headroom)
                 })
             };
 
@@ -2765,6 +2790,16 @@ fn run_pipeline(
                     ))),
                 });
             }
+            let mut shared_results = Vec::with_capacity(shared_handles.len());
+            for handle in shared_handles {
+                shared_results.push(match handle.join() {
+                    Ok(result) => result,
+                    Err(payload) => Err(control.fail(format!(
+                        "Routing/compression worker boundary panicked: {}",
+                        panic_payload(payload)
+                    ))),
+                });
+            }
             let writer_result = match writer_handle.join() {
                 Ok(result) => result,
                 Err(payload) => Err(control.fail(format!(
@@ -2780,6 +2815,9 @@ fn run_pipeline(
                 result?;
             }
             for result in compression_results {
+                result?;
+            }
+            for result in shared_results {
                 result?;
             }
             gate_result?;
@@ -3996,34 +4034,139 @@ fn worker_loop(
         let Some(batch) = recv_or_cancel(receiver, control)? else {
             return Ok(());
         };
-        let batch_id = batch.id;
-        let processed = stage_boundary(
+        route_batch(worker_index, batch, sender, state, control, telemetry)?;
+    }
+}
+
+fn route_batch(
+    worker_index: usize,
+    batch: WorkBatch,
+    sender: &Sender<ProcessedBatch>,
+    state: &SharedState,
+    control: &PipelineControl,
+    telemetry: Option<&BufferedTelemetry>,
+) -> Result<(), String> {
+    let batch_id = batch.id;
+    let processed = stage_boundary(
+        control,
+        &format!("Routing worker {worker_index} while processing batch {batch_id}"),
+        || {
+            inject_test_failure("routing-worker", batch_id)?;
+            process_batch(batch, state)
+        },
+    )?;
+    let send_started = telemetry.map(|_| Instant::now());
+    if let Some(telemetry) = telemetry
+        && sender.is_full()
+    {
+        telemetry.routing_send_full.fetch_add(1, Ordering::Relaxed);
+    }
+    send_or_cancel(
+        sender,
+        processed,
+        control,
+        "Processed batch queue disconnected",
+    )?;
+    if let Some(telemetry) = telemetry {
+        telemetry.routing_batches.fetch_add(1, Ordering::Relaxed);
+        telemetry.routing_send_ns.fetch_add(
+            elapsed_ns(send_started.expect("telemetry start must exist")),
+            Ordering::Relaxed,
+        );
+        BufferedTelemetry::observe_queue(&telemetry.result_queue, sender.len());
+    }
+    Ok(())
+}
+
+enum SharedTask {
+    Compress(QueuedCompressionJob),
+    Route(WorkBatch),
+    RoutingFinished,
+    Finished,
+}
+
+/// Waits for the next unit of buffered FASTQ work, preferring compression.
+///
+/// Compression releases memory and credits held downstream, so it always runs
+/// ahead of routing that would add more. Routing closes first: aggregation ends
+/// only after every worker has dropped its result sender.
+fn next_shared_task(
+    work_receiver: Option<&Receiver<WorkBatch>>,
+    compression_receiver: &Receiver<QueuedCompressionJob>,
+    control: &PipelineControl,
+) -> Result<SharedTask, String> {
+    control.check()?;
+    let routing_closed = crossbeam_channel::never();
+    let work_receiver = work_receiver.unwrap_or(&routing_closed);
+    let task = crossbeam_channel::select_biased! {
+        recv(control.cancel_receiver()) -> _ => return Err(control.root_error()),
+        recv(compression_receiver) -> message =>
+            message.map_or(SharedTask::Finished, SharedTask::Compress),
+        recv(work_receiver) -> message =>
+            message.map_or(SharedTask::RoutingFinished, SharedTask::Route),
+    };
+    control.check()?;
+    Ok(task)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shared_worker_loop(
+    worker_index: usize,
+    work_receiver: &Receiver<WorkBatch>,
+    result_sender: Sender<ProcessedBatch>,
+    compression_receiver: &Receiver<QueuedCompressionJob>,
+    compressed_sender: &Sender<CompressedChunk>,
+    state: &SharedState,
+    compression_level: u32,
+    control: &PipelineControl,
+    telemetry: Option<&BufferedTelemetry>,
+) -> Result<(), String> {
+    let mut result_sender = Some(result_sender);
+    loop {
+        let receive_started = telemetry.map(|_| Instant::now());
+        let task = next_shared_task(
+            result_sender.as_ref().map(|_| work_receiver),
+            compression_receiver,
             control,
-            &format!("Routing worker {worker_index} while processing batch {batch_id}"),
-            || {
-                inject_test_failure("routing-worker", batch_id)?;
-                process_batch(batch, state)
-            },
-        )?;
-        let send_started = telemetry.map(|_| Instant::now());
-        if let Some(telemetry) = telemetry
-            && sender.is_full()
-        {
-            telemetry.routing_send_full.fetch_add(1, Ordering::Relaxed);
-        }
-        send_or_cancel(
-            sender,
-            processed,
-            control,
-            "Processed batch queue disconnected",
         )?;
         if let Some(telemetry) = telemetry {
-            telemetry.routing_batches.fetch_add(1, Ordering::Relaxed);
-            telemetry.routing_send_ns.fetch_add(
-                elapsed_ns(send_started.expect("telemetry start must exist")),
+            telemetry.workers[worker_index].receive_wait_ns.fetch_add(
+                elapsed_ns(receive_started.expect("telemetry start must exist")),
                 Ordering::Relaxed,
             );
-            BufferedTelemetry::observe_queue(&telemetry.result_queue, sender.len());
+        }
+        match task {
+            SharedTask::Compress(queued) => {
+                if let Some(telemetry) = telemetry {
+                    BufferedTelemetry::observe_queue(
+                        &telemetry.compression_queue,
+                        compression_receiver.len(),
+                    );
+                }
+                compress_queued_job(
+                    worker_index,
+                    queued,
+                    compressed_sender,
+                    compression_level,
+                    control,
+                    telemetry,
+                )?;
+            }
+            SharedTask::Route(batch) => {
+                let sender = result_sender
+                    .as_ref()
+                    .ok_or("Internal error: routing resumed after its queue closed")?;
+                let route_started = telemetry.map(|_| Instant::now());
+                route_batch(worker_index, batch, sender, state, control, telemetry)?;
+                if let Some(telemetry) = telemetry {
+                    telemetry.workers[worker_index].routing_ns.fetch_add(
+                        elapsed_ns(route_started.expect("telemetry start must exist")),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            SharedTask::RoutingFinished => result_sender = None,
+            SharedTask::Finished => return Ok(()),
         }
     }
 }
@@ -5343,53 +5486,73 @@ fn compression_loop(
             return Ok(());
         };
         if let Some(telemetry) = telemetry {
-            let worker = &telemetry.workers[worker_index];
-            worker.receive_wait_ns.fetch_add(
+            telemetry.workers[worker_index].receive_wait_ns.fetch_add(
                 elapsed_ns(receive_started.expect("telemetry start must exist")),
                 Ordering::Relaxed,
             );
-            if let Some(queued_at) = queued.queued_at {
-                worker
-                    .ready_queue_wait_ns
-                    .fetch_add(elapsed_ns(queued_at), Ordering::Relaxed);
-            }
             BufferedTelemetry::observe_queue(&telemetry.compression_queue, receiver.len());
         }
-        let key = queued.job.key;
-        let chunk_id = queued.job.chunk_id;
-        let context = format!(
-            "Compression worker {worker_index} for {} chunk {chunk_id}",
-            describe_output_key(key)
-        );
-        let busy_started = telemetry.map(|_| Instant::now());
-        let mut chunk = stage_boundary(control, &context, || {
-            inject_test_failure("compression-worker", chunk_id)?;
-            compress_job(queued.job, compression_level, queued.permit)
-        })?;
-        if let Some(telemetry) = telemetry {
-            let worker = &telemetry.workers[worker_index];
-            worker.jobs.fetch_add(1, Ordering::Relaxed);
-            worker.busy_ns.fetch_add(
-                elapsed_ns(busy_started.expect("telemetry start must exist")),
-                Ordering::Relaxed,
-            );
-            chunk.completed_at = Some(Instant::now());
-        }
-        let send_started = telemetry.map(|_| Instant::now());
-        send_or_cancel(
+        compress_queued_job(
+            worker_index,
+            queued,
             sender,
-            chunk,
+            compression_level,
             control,
-            "Compressed chunk queue disconnected",
+            telemetry,
         )?;
-        if let Some(telemetry) = telemetry {
-            telemetry.workers[worker_index].send_ns.fetch_add(
-                elapsed_ns(send_started.expect("telemetry start must exist")),
-                Ordering::Relaxed,
-            );
-            BufferedTelemetry::observe_queue(&telemetry.completed_queue, sender.len());
-        }
     }
+}
+
+fn compress_queued_job(
+    worker_index: usize,
+    queued: QueuedCompressionJob,
+    sender: &Sender<CompressedChunk>,
+    compression_level: u32,
+    control: &PipelineControl,
+    telemetry: Option<&BufferedTelemetry>,
+) -> Result<(), String> {
+    if let Some(telemetry) = telemetry
+        && let Some(queued_at) = queued.queued_at
+    {
+        telemetry.workers[worker_index]
+            .ready_queue_wait_ns
+            .fetch_add(elapsed_ns(queued_at), Ordering::Relaxed);
+    }
+    let key = queued.job.key;
+    let chunk_id = queued.job.chunk_id;
+    let context = format!(
+        "Compression worker {worker_index} for {} chunk {chunk_id}",
+        describe_output_key(key)
+    );
+    let busy_started = telemetry.map(|_| Instant::now());
+    let mut chunk = stage_boundary(control, &context, || {
+        inject_test_failure("compression-worker", chunk_id)?;
+        compress_job(queued.job, compression_level, queued.permit)
+    })?;
+    if let Some(telemetry) = telemetry {
+        let worker = &telemetry.workers[worker_index];
+        worker.jobs.fetch_add(1, Ordering::Relaxed);
+        worker.busy_ns.fetch_add(
+            elapsed_ns(busy_started.expect("telemetry start must exist")),
+            Ordering::Relaxed,
+        );
+        chunk.completed_at = Some(Instant::now());
+    }
+    let send_started = telemetry.map(|_| Instant::now());
+    send_or_cancel(
+        sender,
+        chunk,
+        control,
+        "Compressed chunk queue disconnected",
+    )?;
+    if let Some(telemetry) = telemetry {
+        telemetry.workers[worker_index].send_ns.fetch_add(
+            elapsed_ns(send_started.expect("telemetry start must exist")),
+            Ordering::Relaxed,
+        );
+        BufferedTelemetry::observe_queue(&telemetry.completed_queue, sender.len());
+    }
+    Ok(())
 }
 
 fn compress_job(
@@ -6763,32 +6926,73 @@ mod tests {
     use flate2::read::MultiGzDecoder;
 
     #[test]
-    fn buffered_worker_counts_match_fixed_paired_fastq_plan() {
-        let eight = ThreadPlan::new(8, true, true).unwrap();
-        let twenty_four = ThreadPlan::new(24, true, true).unwrap();
-        assert_eq!(
-            (
-                eight.initial_input_threads,
-                dedicated_accumulator_worker_slots(eight.initial_worker_threads).unwrap()
-            ),
-            (2, (1, 2))
-        );
-        assert_eq!(
-            (
-                twenty_four.initial_input_threads,
-                dedicated_accumulator_worker_slots(twenty_four.initial_worker_threads).unwrap()
-            ),
-            (7, (4, 10))
-        );
+    fn buffered_fastq_workers_and_accumulator_stay_within_worker_slots() {
+        assert_eq!(buffered_fastq_worker_slots(1), (2, 0));
+        assert_eq!(buffered_fastq_worker_slots(2), (2, 0));
+        assert_eq!(buffered_fastq_worker_slots(3), (2, 1));
+        for threads in [4, 8, 24, 64, 128] {
+            for (paired, has_gzip) in [(false, false), (false, true), (true, false), (true, true)] {
+                let plan = ThreadPlan::new(threads, paired, has_gzip).unwrap();
+                let (shared, accumulators) =
+                    buffered_fastq_worker_slots(plan.initial_worker_threads);
+                assert_eq!(shared + accumulators, plan.initial_worker_threads);
+                assert_eq!(
+                    plan.parser_threads + plan.initial_input_threads + shared + accumulators,
+                    threads
+                );
+            }
+        }
     }
 
     #[test]
-    fn dedicated_accumulator_consumes_one_existing_worker_slot() {
-        assert_eq!(dedicated_accumulator_worker_slots(4), Ok((1, 2)));
-        assert_eq!(dedicated_accumulator_worker_slots(15), Ok((4, 10)));
-        assert!(dedicated_accumulator_worker_slots(1).is_err());
-        assert!(dedicated_accumulator_worker_slots(2).is_err());
-        assert_eq!(dedicated_accumulator_worker_slots(3), Ok((1, 1)));
+    fn shared_worker_prefers_compression_and_closes_routing_first() {
+        let control = PipelineControl::new();
+        let (work_sender, work_receiver) = bounded(1);
+        let (compression_sender, compression_receiver) = bounded(1);
+        work_sender
+            .send(WorkBatch {
+                id: 0,
+                items: Vec::new(),
+                duplicates: Vec::new(),
+                fastq_backings: Vec::new(),
+                permit: PermitGuard::detached("test batch"),
+            })
+            .unwrap();
+        compression_sender
+            .send(QueuedCompressionJob {
+                job: CompressionJob {
+                    part: 0,
+                    gzip: true,
+                    key: OutputKey {
+                        target: OutputTarget::Sample { sample_id: 0 },
+                        mate: OutputMate::Single,
+                    },
+                    chunk_id: 0,
+                    fastq_bytes: b"@r\nA\n+\nI\n".to_vec(),
+                    flush_reason: CompressionFlushReason::ChunkThreshold,
+                },
+                permit: PermitGuard::detached("test compression"),
+                queued_at: None,
+            })
+            .unwrap();
+        drop(work_sender);
+
+        let next = |routing_open: bool| {
+            next_shared_task(
+                routing_open.then_some(&work_receiver),
+                &compression_receiver,
+                &control,
+            )
+        };
+        assert!(matches!(next(true), Ok(SharedTask::Compress(_))));
+        assert!(matches!(next(true), Ok(SharedTask::Route(_))));
+        // Compression is still open here, so routing must report its own end.
+        assert!(matches!(next(true), Ok(SharedTask::RoutingFinished)));
+        drop(compression_sender);
+        assert!(matches!(next(false), Ok(SharedTask::Finished)));
+
+        control.fail("root failure");
+        assert_eq!(next(false).err().as_deref(), Some("root failure"));
     }
 
     fn test_output_dir(name: &str) -> std::path::PathBuf {
@@ -7317,8 +7521,8 @@ mod tests {
             ("direct-worker:0:27", false, "panic", 3, 8),
             ("direct-writer:0:0", false, "panic", 1, 8),
             ("routing-worker:0:27", false, "panic", 3, 8),
-            // The selected eight-thread paired plan has one routing worker;
-            // use a larger fixed plan to exercise concurrent routing failure.
+            // The eight-thread paired plan has 24 batch credits.
+            ("routing-worker:0:23", true, "panic", 3, 8),
             ("routing-worker:0:27", true, "panic", 3, 12),
             // Chunk zero stays active while all 27 remaining end-to-end
             // compression credits are held by later ordered chunks.
