@@ -55,11 +55,24 @@ gzipped FASTQ input at 1 to 24 threads. For CRAM input it was 1.2 to 2 times as
 fast up to 8 threads and within 4% from 12. More samples favor `buffered`
 further. Its files are up to 2% larger with only a few samples or one thread.
 
-Gzipped FASTQ is decompressed by the parser threads up to 9 threads for
-single-end input and 25 for paired input. Larger budgets decode each file in
-parallel, which is faster only when there are threads to spare because it costs
-more CPU time in total. Parallel decoding of paired input has not been
-benchmarked: the test machine has 24 threads.
+Small budgets decompress gzipped FASTQ in the parser threads. Larger ones decode
+each file in parallel:
+
+| Input | Parallel decoding from |
+| --- | ---: |
+| Single-end | 10 threads |
+| Paired, BGZF | 16 threads |
+| Paired, ordinary gzip | 24 threads |
+
+BGZF is gzip made of small independent blocks, as written by `bgzip`. It decodes
+in parallel for little extra CPU time, so it starts earlier; both files of a
+pair must use it. Decoding an ordinary gzip stream in parallel costs about 30%
+more CPU time in total and up to about 600 MiB of memory, and saves nothing on
+runs of a second or less.
+
+On 39.4 million real read pairs (32 + 72 bases, 383 samples) on the i7-13700K,
+parallel decoding took 24 threads from 8.9 to 6.9 s with ordinary gzip, and from
+9.6 to 5.4 s with BGZF.
 
 Startup logs the requested and selected mode. In parallel runs, `direct`
 compresses each batch's populated sample buffers with low coordination overhead;
@@ -112,7 +125,7 @@ single-end reads.
 
 | Input and output | Reads | 4 threads | 8 threads | 24 threads |
 | --- | --- | ---: | ---: | ---: |
-| FASTQ.gz to FASTQ.gz | paired | 2.53 to 1.50 s | 1.40 to 0.76 s | 1.13 to 0.48 s |
+| FASTQ.gz to FASTQ.gz | paired | 2.53 to 1.50 s | 1.40 to 0.76 s | 1.13 to 0.54 s |
 | FASTQ.gz to FASTQ.gz | single | 0.65 to 0.48 s | 0.87 to 0.39 s | 0.87 to 0.24 s |
 | CRAM to FASTQ.gz | paired | 5.42 to 1.52 s | 2.73 to 0.77 s | 2.65 to 0.42 s |
 | CRAM to FASTQ.gz | single | 2.07 to 0.75 s | 1.39 to 0.31 s | 1.38 to 0.17 s |

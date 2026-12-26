@@ -2208,12 +2208,12 @@ fn run_pipeline(
     }
 
     let paired = input.is_paired();
-    let has_gzip = input.has_gzip()?;
+    let gzip = input.gzip()?;
     let thread_plan = match &input {
         InputSource::Fastq(files) => {
             // Interleaved pairs arrive in one file, read by one thread.
             let two_files = matches!(files, InputFiles::Paired { .. });
-            ThreadPlan::new(threads, two_files, has_gzip)?
+            ThreadPlan::new(threads, two_files, gzip)?
         }
         InputSource::Cram { output_format, .. } => {
             ThreadPlan::for_cram(threads, paired, *output_format == OutputFormat::Cram)?
@@ -6724,23 +6724,27 @@ mod tests {
 
     #[test]
     fn buffered_fastq_stages_stay_within_the_thread_budget() {
-        let slots = |threads, paired, has_gzip| {
-            buffered_fastq_worker_slots(&ThreadPlan::new(threads, paired, has_gzip).unwrap())
+        use crate::input::GzipInput::{self, Blocks, Stream};
+        let slots = |threads, paired, gzip| {
+            buffered_fastq_worker_slots(&ThreadPlan::new(threads, paired, gzip).unwrap())
         };
-        assert_eq!(slots(1, false, false), (2, 0));
-        assert_eq!(slots(2, true, false), (2, 0));
-        assert_eq!(slots(4, true, false), (3, 1));
-        assert_eq!(slots(8, true, false), (7, 1));
-        assert_eq!(slots(8, true, true), (6, 1));
+        assert_eq!(slots(1, false, GzipInput::None), (2, 0));
+        assert_eq!(slots(2, true, GzipInput::None), (2, 0));
+        assert_eq!(slots(4, true, GzipInput::None), (3, 1));
+        assert_eq!(slots(8, true, GzipInput::None), (7, 1));
+        assert_eq!(slots(8, true, Stream), (6, 1));
         let cram = ThreadPlan::for_cram(24, true, false).unwrap();
         assert_eq!(cram.cram_decode_threads, 4);
         assert_eq!(buffered_fastq_worker_slots(&cram), (18, 1));
         // Every parser and the accumulator can fill a core at this size.
-        assert_eq!(slots(24, false, false), (22, 1));
-        assert_eq!(slots(24, true, false), (21, 1));
+        assert_eq!(slots(24, false, GzipInput::None), (22, 1));
+        assert_eq!(slots(24, true, GzipInput::None), (21, 1));
         for threads in 3..=128 {
-            for (paired, has_gzip) in [(false, false), (false, true), (true, false), (true, true)] {
-                let plan = ThreadPlan::new(threads, paired, has_gzip).unwrap();
+            for (paired, gzip) in [false, true]
+                .into_iter()
+                .flat_map(|paired| [GzipInput::None, Blocks, Stream].map(|gzip| (paired, gzip)))
+            {
+                let plan = ThreadPlan::new(threads, paired, gzip).unwrap();
                 let (shared, _) = buffered_fastq_worker_slots(&plan);
                 assert_eq!(
                     shared + plan.initial_input_threads + buffered_serial_stage_slots(&plan),

@@ -1,3 +1,5 @@
+use crate::input::GzipInput;
+
 const PRESSURE_STREAK_TARGET: i8 = 3;
 /// One CRAM reader thread cannot keep more decoders than this busy.
 const MAX_CRAM_DECODE_THREADS: usize = 8;
@@ -27,21 +29,16 @@ impl ThreadPlan {
     pub(crate) fn new(
         requested_threads: usize,
         paired: bool,
-        has_gzip: bool,
+        gzip: GzipInput,
     ) -> Result<Self, String> {
-        Self::with_parser_threads(
-            requested_threads,
-            if paired { 2 } else { 1 },
-            paired,
-            has_gzip,
-        )
+        Self::with_parser_threads(requested_threads, if paired { 2 } else { 1 }, paired, gzip)
     }
 
     pub(crate) fn with_parser_threads(
         requested_threads: usize,
         parser_threads: usize,
         paired: bool,
-        has_gzip: bool,
+        gzip: GzipInput,
     ) -> Result<Self, String> {
         if requested_threads == 0 {
             return Err("Thread budget must be greater than 0".into());
@@ -56,16 +53,17 @@ impl ThreadPlan {
             .ok_or("Thread accounting overflow")?
             .saturating_sub(requested_threads);
 
-        // Parallel decoding costs extra CPU time, and only several decoders per
-        // file outrun a parser thread that decompresses its own file. On an
-        // i7-13700K one file broke even at three decoders. Two files already
-        // decompress side by side and still did better inline at seven.
-        let (desired_input, minimum_input) = if paired {
-            (shared_slots / 3, 8)
-        } else {
-            (shared_slots.div_ceil(4), 3)
+        // Decompressing an ordinary gzip stream in parallel costs extra CPU time,
+        // so it needs threads that the workers can spare; BGZF blocks cost
+        // little extra. Two files already decompress side by side in their
+        // parser threads. The smallest budgets are where parallel decoding
+        // stopped slowing down any tested input on an i7-13700K.
+        let (desired_input, smallest_budget) = match (paired, gzip) {
+            (true, GzipInput::Blocks) => (shared_slots / 4, 16),
+            (true, _) => (shared_slots / 3, 24),
+            (false, _) => (shared_slots.div_ceil(4), 10),
         };
-        let parallel_gzip = has_gzip && desired_input >= minimum_input;
+        let parallel_gzip = gzip != GzipInput::None && requested_threads >= smallest_budget;
 
         let (initial_input_threads, initial_worker_threads, max_input_threads, adaptive) =
             if parallel_gzip {
@@ -104,7 +102,7 @@ impl ThreadPlan {
             max_input_threads,
             worker_headroom,
             parallel_gzip,
-            inline_gzip: has_gzip && !parallel_gzip,
+            inline_gzip: gzip != GzipInput::None && !parallel_gzip,
             adaptive,
             budget_overcommit,
             cram_decode_threads: 0,
@@ -298,7 +296,7 @@ mod tests {
     use super::*;
 
     fn gzip_plan(threads: usize, paired: bool) -> (usize, usize, usize, usize, bool) {
-        let plan = ThreadPlan::new(threads, paired, true).unwrap();
+        let plan = ThreadPlan::new(threads, paired, GzipInput::Stream).unwrap();
         assert_ne!(plan.parallel_gzip, plan.inline_gzip);
         assert_eq!(plan.adaptive, plan.parallel_gzip);
         (
@@ -317,21 +315,34 @@ mod tests {
     }
 
     #[test]
-    fn paired_gzip_decodes_in_parallel_from_twenty_six_threads() {
-        assert_eq!(gzip_plan(25, true), (2, 0, 23, 23, false));
-        assert_eq!(gzip_plan(26, true), (2, 8, 16, 23, true));
+    fn paired_gzip_decodes_in_parallel_from_twenty_four_threads() {
+        assert_eq!(gzip_plan(23, true), (2, 0, 21, 21, false));
+        assert_eq!(gzip_plan(24, true), (2, 7, 15, 21, true));
+    }
+
+    #[test]
+    fn paired_bgzf_decodes_in_parallel_from_sixteen_threads() {
+        let plan = |threads| {
+            let plan = ThreadPlan::new(threads, true, GzipInput::Blocks).unwrap();
+            assert_ne!(plan.parallel_gzip, plan.inline_gzip);
+            (plan.initial_input_threads, plan.initial_worker_threads)
+        };
+        assert_eq!(plan(15), (0, 13));
+        assert_eq!(plan(16), (3, 11));
+        assert_eq!(plan(24), (5, 17));
+        assert_eq!(plan(64), (15, 47));
     }
 
     #[test]
     fn uncompressed_input_has_no_gzip_stage() {
-        let plan = ThreadPlan::new(64, true, false).unwrap();
+        let plan = ThreadPlan::new(64, true, GzipInput::None).unwrap();
         assert!(!plan.parallel_gzip && !plan.inline_gzip && !plan.adaptive);
     }
 
     #[test]
     fn sixty_four_thread_server_plans_scale() {
-        let se = ThreadPlan::new(64, false, true).unwrap();
-        let pe = ThreadPlan::new(64, true, true).unwrap();
+        let se = ThreadPlan::new(64, false, GzipInput::Stream).unwrap();
+        let pe = ThreadPlan::new(64, true, GzipInput::Stream).unwrap();
 
         assert_eq!(
             (
@@ -354,8 +365,8 @@ mod tests {
 
     #[test]
     fn small_budgets_skip_rapidgzip() {
-        let se = ThreadPlan::new(4, false, true).unwrap();
-        let pe = ThreadPlan::new(4, true, true).unwrap();
+        let se = ThreadPlan::new(4, false, GzipInput::Stream).unwrap();
+        let pe = ThreadPlan::new(4, true, GzipInput::Stream).unwrap();
 
         assert_eq!(
             (
@@ -444,7 +455,7 @@ mod tests {
 
     #[test]
     fn high_queue_pressure_moves_slot_to_workers() {
-        let plan = ThreadPlan::new(26, true, true).unwrap();
+        let plan = ThreadPlan::new(26, true, GzipInput::Stream).unwrap();
         let mut allocation = plan.adaptive_allocation().unwrap();
 
         assert!(allocation.observe(16, 16).is_none());
@@ -460,7 +471,7 @@ mod tests {
 
     #[test]
     fn low_queue_pressure_moves_slot_to_input() {
-        let plan = ThreadPlan::new(10, false, true).unwrap();
+        let plan = ThreadPlan::new(10, false, GzipInput::Stream).unwrap();
         let mut allocation = plan.adaptive_allocation().unwrap();
 
         assert!(allocation.observe(0, 16).is_none());
@@ -476,7 +487,7 @@ mod tests {
 
     #[test]
     fn adaptive_input_growth_preserves_two_output_pipeline_workers() {
-        let plan = ThreadPlan::new(10, false, true).unwrap();
+        let plan = ThreadPlan::new(10, false, GzipInput::Stream).unwrap();
         let mut allocation = plan.adaptive_allocation().unwrap();
 
         for _ in 0..12 {

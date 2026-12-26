@@ -214,9 +214,11 @@ overcommit. `--threads 1` continues to use the serial reference path. Direct
 parallel runs route and compress each batch within one worker.
 
 Gzipped FASTQ is decompressed by the parser threads unless the budget is large.
-Parallel gzip decoding costs more CPU time in total, so it only pays once at
-least three threads per single-end file, or four per paired file, can be spared.
-That is from 10 threads for single-end and 26 for paired input.
+Parallel decoding of an ordinary gzip stream costs more CPU time in total, so it
+only starts once the workers can spare the threads: from 10 threads for
+single-end and 24 for paired input. BGZF blocks cost little extra, so
+paired BGZF input starts at 16. The format is read from the first header of each
+file, and only affects scheduling.
 
 CRAM thread planning is isolated from FASTQ planning. rust-htslib
 `Reader::set_threads(N)` supplies `N` additional HTSlib decoder workers. For

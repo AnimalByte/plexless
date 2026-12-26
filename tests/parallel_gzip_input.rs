@@ -12,6 +12,8 @@ use common::{TestDir, read_gzip_text};
 
 /// Enough threads for both single-end and paired input to decode in parallel.
 const PARALLEL_DECODING_THREADS: usize = 32;
+/// Paired BGZF input decodes in parallel here, but ordinary gzip does not.
+const PARALLEL_BGZF_THREADS: usize = 16;
 
 fn write_gzip(test: &TestDir, name: &str, text: &str) -> PathBuf {
     let path = test.child(name);
@@ -21,6 +23,16 @@ fn write_gzip(test: &TestDir, name: &str, text: &str) -> PathBuf {
         .write_all(text.as_bytes())
         .expect("Could not write gzip fixture");
     encoder.finish().expect("Could not finish gzip fixture");
+    path
+}
+
+fn write_bgzf(test: &TestDir, name: &str, text: &str) -> PathBuf {
+    let path = test.child(name);
+    let mut writer =
+        rust_htslib::bgzf::Writer::from_path(&path).expect("Could not create BGZF fixture");
+    writer
+        .write_all(text.as_bytes())
+        .expect("Could not write BGZF fixture");
     path
 }
 
@@ -156,6 +168,32 @@ fn automatic_parallel_gzip_single_end_matches_serial_reference() {
     );
 }
 
+fn assert_paired_outputs_match(serial_output: &Path, parallel_output: &Path) {
+    for filename in [
+        "sample_1_R1.fastq.gz",
+        "sample_1_R2.fastq.gz",
+        "unassigned_R1.fastq.gz",
+    ] {
+        assert_eq!(
+            read_gzip_text(&serial_output.join(filename)),
+            read_gzip_text(&parallel_output.join(filename)),
+            "parallel gzip output differs for {filename}"
+        );
+    }
+
+    assert!(!serial_output.join("unassigned_R2.fastq.gz").exists());
+    assert!(!parallel_output.join("unassigned_R2.fastq.gz").exists());
+
+    assert_same_text_file(
+        &serial_output.join("fastq_stats.tsv"),
+        &parallel_output.join("fastq_stats.tsv"),
+    );
+    assert_same_text_file(
+        &serial_output.join("barcode_stats.tsv"),
+        &parallel_output.join("barcode_stats.tsv"),
+    );
+}
+
 #[test]
 fn automatic_parallel_gzip_paired_end_preserves_pair_resync() {
     let test = TestDir::new("automatic-parallel-gzip-pe");
@@ -201,8 +239,9 @@ fn automatic_parallel_gzip_paired_end_preserves_pair_resync() {
 
     let r1 = write_gzip(&test, "R1.fastq.gz", &r1_text);
     let r2 = write_gzip(&test, "R2.fastq.gz", &r2_text);
+    let bgzf_r1 = write_bgzf(&test, "R1.bgzf.fastq.gz", &r1_text);
+    let bgzf_r2 = write_bgzf(&test, "R2.bgzf.fastq.gz", &r2_text);
     let serial_output = test.child("serial");
-    let parallel_output = test.child("parallel");
 
     plexless::demux::run(paired_args(
         r1.clone(),
@@ -213,35 +252,24 @@ fn automatic_parallel_gzip_paired_end_preserves_pair_resync() {
     ))
     .expect("Serial paired gzip demultiplexing should succeed");
 
-    plexless::demux::run_with_threads(
-        paired_args(r1, r2, barcodes, samples, parallel_output.clone()),
-        PARALLEL_DECODING_THREADS,
-    )
-    .expect("Automatic parallel paired gzip demultiplexing should succeed");
-
-    for filename in [
-        "sample_1_R1.fastq.gz",
-        "sample_1_R2.fastq.gz",
-        "unassigned_R1.fastq.gz",
+    for (name, r1, r2, threads) in [
+        ("gzip", r1, r2, PARALLEL_DECODING_THREADS),
+        ("bgzf", bgzf_r1, bgzf_r2, PARALLEL_BGZF_THREADS),
     ] {
-        assert_eq!(
-            read_gzip_text(&serial_output.join(filename)),
-            read_gzip_text(&parallel_output.join(filename)),
-            "parallel gzip output differs for {filename}"
-        );
+        let parallel_output = test.child(name);
+        plexless::demux::run_with_threads(
+            paired_args(
+                r1,
+                r2,
+                barcodes.clone(),
+                samples.clone(),
+                parallel_output.clone(),
+            ),
+            threads,
+        )
+        .expect("Automatic parallel paired gzip demultiplexing should succeed");
+        assert_paired_outputs_match(&serial_output, &parallel_output);
     }
-
-    assert!(!serial_output.join("unassigned_R2.fastq.gz").exists());
-    assert!(!parallel_output.join("unassigned_R2.fastq.gz").exists());
-
-    assert_same_text_file(
-        &serial_output.join("fastq_stats.tsv"),
-        &parallel_output.join("fastq_stats.tsv"),
-    );
-    assert_same_text_file(
-        &serial_output.join("barcode_stats.tsv"),
-        &parallel_output.join("barcode_stats.tsv"),
-    );
 
     let stats = fs::read_to_string(serial_output.join("fastq_stats.tsv")).unwrap();
     let mut rows = stats.lines().skip(1).map(|line| line.split('\t'));
