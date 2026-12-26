@@ -44,8 +44,10 @@ instead of requiring every output file to remain open simultaneously.
 
 `--threads` is a total work budget, not simply a worker count. Plexless accounts
 for FASTQ parser threads, parallel gzip decompression, routing, buffered
-accumulation, and output compression. Buffered FASTQ fixes that allocation at
-startup; it does not dynamically remove compression capacity while running.
+accumulation, and output compression. Buffered FASTQ routing and compression
+share one worker pool: each worker takes whichever stage has work, preferring
+compression. The split therefore follows the workload, such as the extra routing
+cost of paired overlap, at any thread count and needs no tuning.
 The compiled routing representation is immutable and shared without hot-path
 locks.
 
@@ -64,11 +66,12 @@ batch-owned byte blocks and routes compact checked descriptors into one ordered
 accumulator. Trimming is represented by offsets, and records are serialized
 directly into their destination buffers without per-record output allocation.
 The default target is 32 KiB of uncompressed FASTQ per gzip member. One bounded
-ready-job reservoir feeds shared zlib-rs compression workers; completed members
-may finish out of order, but per-output sequence IDs preserve original record
-order without globally ordering unrelated outputs. When the worker budget is
-too small to reserve a dedicated accumulator while retaining routing and
-compression, ordering and accumulation remain combined.
+ready-job reservoir feeds the shared workers' zlib-rs compression; completed
+members may finish out of order, but per-output sequence IDs preserve original
+record order without globally ordering unrelated outputs. When the worker budget
+is too small to reserve a dedicated accumulator beside two shared workers,
+ordering and accumulation remain combined. The accumulator is a single thread, so
+it bounds buffered throughput once enough shared workers are available.
 
 The accumulator memory budget is a pressure limit, not a preallocation. Auto
 sizing reserves a conservative part of currently available memory, capped at

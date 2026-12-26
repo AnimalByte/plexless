@@ -196,14 +196,20 @@ output. Serial direct caches at most its configured number of gzip encoders;
 parallel direct caches that many raw writers while each active worker owns one
 transient encoder.
 
-Buffered FASTQ fixes its stage allocation at startup. When the shared worker
-budget can retain at least one routing and one compression worker, one existing
-worker slot is reserved for the dedicated accumulator. Smaller parallel budgets
-combine ordering and accumulation instead. The order coordinator and ordered
+Buffered FASTQ workers are shared between routing and compression. Each worker
+waits on both queues and prefers compression, because that releases memory and
+credits held downstream. The result queue has one slot per batch credit, so a
+worker never blocks after routing and can always return to compression; this is
+what keeps the pool free of deadlock. Workers drop their result sender when
+routing input closes, which lets aggregation finish before compression closes.
+When the budget holds at least two shared workers beside it, one worker slot is
+reserved for the dedicated accumulator. Smaller parallel budgets combine ordering
+and accumulation instead. CRAM-to-FASTQ keeps separate routing and compression
+workers with a fixed split. The order coordinator and ordered
 writer are fixed infrastructure threads outside the work budget, as in the
 existing staged design; startup reports the exact allocation and any minimum
 overcommit. `--threads 1` continues to use the serial reference path. Direct
-parallel runs retain their shared combined routing/compression worker design.
+parallel runs route and compress each batch within one worker.
 
 CRAM thread planning is isolated from FASTQ planning. rust-htslib
 `Reader::set_threads(N)` supplies `N` additional HTSlib decoder workers. For
