@@ -72,7 +72,7 @@ in `@HD` with `SO:queryname` or `GO:query`. See the complete
 | Flag | Default | Description |
 | --- | ---: | --- |
 | `-o`, `--output <DIR>` | Required | Output directory. Plexless creates it if absent; an existing directory must be empty. |
-| `--compression-level <0-9>` | `2` | Compression level for output FASTQ gzip streams or CRAM files. Lower levels generally favor throughput. |
+| `--compression-level <0-9>` | `3`; CRAM output `2` | Compression level for output FASTQ gzip streams or CRAM files. Lower levels generally favor throughput. |
 | `--output-mode <MODE>` | `auto` | `auto`, `direct`, or `buffered`. Auto selects buffered. Does not apply to CRAM output. |
 | `--output-chunk-size <SIZE>` | `auto` | Buffered-mode target for uncompressed bytes per gzip member. Auto uses 32 KiB, or 128 KiB–1 MiB for CRAM input with `--threads 1`. Explicit values must be 32 KiB–64 MiB and no larger than the buffer budget. |
 | `--output-buffer-memory <SIZE>` | `auto` | Buffered-mode memory budget for active output accumulators. Explicit values must be at least 1 MiB and no more than half of currently available memory. |
@@ -113,7 +113,7 @@ plexless --threads 8 demux \
   --samples samples.tsv \
   --output demux_out \
   --max-mismatches 1 \
-  --compression-level 2 \
+  --compression-level 3 \
   --write-unassigned
 ```
 
