@@ -12,7 +12,7 @@ unmapped CRAM -> HTSlib reader/background decode, validation+
   -> bounded record batches
   -> demultiplexing workers
   -> FASTQ: selected direct/buffered serialization and gzip writers
-     CRAM: ordered HTSlib metadata-preserving record writers
+     CRAM: ordered record writers and a shared HTSlib compression pool
 ```
 
 Paired input validates normalized record IDs and uses bounded lookahead to
@@ -50,15 +50,20 @@ their existing contracts.
 paths. Parallel buffered FASTQ input is copied once into immutable byte blocks;
 work items carry compact block/record descriptors rather than owned `id`/`seq`/
 `qual` vectors. Serial FASTQ and the low-fan-out direct path retain their simpler
-owned-record/writer machinery. CRAM keeps an owned normalized FASTQ-style read
-alongside the original HTS record because metadata must remain attached through
-routing and optional CRAM output. Numeric CRAM qualities are converted to
-Phred+33 at that boundary.
+owned-record/writer machinery.
 
-CRAM output diverges after the shared route/trim decision. Its ordered writer
-updates SEQ/QUAL in the carried source record and applies the documented metadata
-policy. Buffered FASTQ instead serializes borrowed batch-owned records directly
-into persistent destination accumulators before parallel gzip compression.
+One thread reads CRAM, so it does as little as possible: it validates each
+record, groups mates, and copies the packed HTSlib bytes into a block. Workers
+unpack bases and convert numeric qualities to Phred+33. For FASTQ output HTSlib
+also skips auxiliary tags, which FASTQ cannot hold, and the unpacked reads enter
+the same routes as FASTQ input.
+
+CRAM output diverges after the shared route/trim decision. The worker updates
+SEQ/QUAL in a copy of the source record, applies the documented metadata policy,
+and adds the finished record to one block per batch. The ordered writer only
+hands those records to HTSlib. Buffered FASTQ instead serializes borrowed
+batch-owned records directly into persistent destination accumulators before
+parallel gzip compression.
 
 ## Compiled hierarchical model
 
@@ -109,9 +114,9 @@ only the current node's candidates.
 
 Before input processing, `OutputLayout` counts sample/mate streams as
 `(samples + enabled unassigned target) * mates`. `--output-mode auto` selects
-the direct pipeline below 384 streams and the buffered pipeline at 384 or more.
-Explicit `direct` and `buffered` values bypass this stable stream-count
-threshold. The startup report records the decision.
+the buffered pipeline for all FASTQ output, whether the input is FASTQ or CRAM.
+Explicit `direct` and `buffered` values bypass this selection. The startup report
+records the decision.
 
 Parallel direct mode routes, serializes, and compresses each populated output
 fragment inside its work-batch worker. Its bounded writer reorders completed
@@ -153,26 +158,24 @@ concatenated `.fastq.gz` readable by standard multi-member gzip tools.
 
 Buffered auto sizing reads Linux `MemAvailable` and, when present, tighter
 cgroup memory headroom. One quarter is assigned to active output bytes, clamped
-to 16 MiB–2 GiB and never above half of available memory. FASTQ input uses a
-qualified 32 KiB target chunk; CRAM-to-FASTQ retains the established
-memory-per-stream 128 KiB–1 MiB target. A global pressure check flushes the
+to 16 MiB–2 GiB and never above half of available memory. The target chunk is
+32 KiB, except that CRAM-to-FASTQ with `--threads 1` uses 128 KiB–1 MiB depending
+on memory per stream. A global pressure check flushes the
 largest accumulator when the logical budget is exceeded; vector growth can
 transiently reserve more capacity, which is why the policy leaves substantial
 headroom.
 
 Work, processed-batch, compression-job, and compressed-result channels are all
-bounded. One end-to-end credit pool bounds active and completed batches plus
-the pre-aggregation reorder map. A second bounds queued jobs, active
-compression, completed members, and writer reorder state. Its credit count is
-the smaller of a bounded queue-derived limit and the accumulator budget divided
-by the target chunk size. Buffered FASTQ reserves eight ready-job slots and
-eight compression credits per base queue unit; CRAM-to-FASTQ retains its
-previous queue relationship. A chunk can exceed its target by one serialized
+bounded. One end-to-end credit pool bounds active and completed batches plus the
+pre-aggregation reorder map. A second bounds queued jobs, active compression,
+completed members, and writer reorder state. Its credit count is the smaller of
+a bounded queue-derived limit and the accumulator budget divided by the target
+chunk size. Buffered FASTQ reserves eight ready-job slots and eight compression
+credits per base queue unit. A chunk can exceed its target by one serialized
 record, and an active encoder briefly holds compressed and uncompressed forms;
 these bounded transients are included in the process headroom rather than the
-accumulator's logical-byte counter. Paired
-resynchronization is separately bounded to 1,024 records per mate, plus
-256-record reader queues.
+accumulator's logical-byte counter. Paired resynchronization is separately
+bounded to 1,024 records per mate, plus 256-record reader queues.
 
 The writer cache defaults to the smaller of expected streams, 256, and the
 process descriptor soft limit minus a 64-descriptor reserve. Reopening a file
@@ -184,10 +187,9 @@ CRAM is deliberately different: its stream cannot use the gzip member-reopen
 model. All potentially populated CRAM destinations remain open, so startup
 preflights the destination count plus a 64-descriptor reserve. Unix builds
 raise a low soft `RLIMIT_NOFILE` only within the existing hard limit and fail
-before output creation when the hard limit is insufficient. Open HTSlib CRAM
-writers also have linear memory cost; measured peak RSS was about 152/291/575
-MiB with one writer owner and 164/311/615 MiB with two writer owners at
-384/750/1,500 active output files on the qualification host.
+before output creation when the hard limit is insufficient. Every open CRAM file
+also fills its own container, so memory grows with the number of files; see
+[CRAM output memory](cram.md#output-and-completion).
 
 Direct mode does not allocate persistent accumulators or separate compression
 queues. Its work/result queues and end-to-end batch credits remain bounded, and
@@ -204,24 +206,33 @@ what keeps the pool free of deadlock. Workers drop their result sender when
 routing input closes, which lets aggregation finish before compression closes.
 When the budget holds at least two shared workers beside it, one worker slot is
 reserved for the dedicated accumulator. Smaller parallel budgets combine ordering
-and accumulation instead. CRAM-to-FASTQ keeps separate routing and compression
-workers with a fixed split. The order coordinator and ordered
+and accumulation instead. CRAM-to-FASTQ uses the same pool, after setting aside
+its HTSlib decoders. The order coordinator and ordered
 writer are fixed infrastructure threads outside the work budget, as in the
 existing staged design; startup reports the exact allocation and any minimum
 overcommit. `--threads 1` continues to use the serial reference path. Direct
 parallel runs route and compress each batch within one worker.
 
+Gzipped FASTQ is decompressed by the parser threads unless the budget is large.
+Parallel gzip decoding costs more CPU time in total, so it only pays once at
+least three threads per single-end file, or four per paired file, can be spared.
+That is from 10 threads for single-end and 26 for paired input.
+
 CRAM thread planning is isolated from FASTQ planning. rust-htslib
 `Reader::set_threads(N)` supplies `N` additional HTSlib decoder workers. For
-CRAM-to-FASTQ, one quarter of budgets of four or more is assigned to decode,
-capped at eight. CRAM-to-CRAM keeps decode inline, restores global batch order,
-then deterministically maps each destination to one permanent writer owner.
-Budgets of eight or more use two writers plus one order coordinator; lower
-staged budgets combine ordering and writing on one thread. Each owner queue is
-bounded to two batch chunks, and a shared batch permit is released only after
-all shard chunks are consumed. `--threads 1` instead reads, routes, and writes
-inline on the caller thread. Budgets of four or more stay within the request;
-the two-thread staged minimum overcommit is logged explicitly.
+CRAM-to-FASTQ, decoding gets one quarter of the budget for single-end reads and
+about one fifth for paired reads, capped at eight.
+
+CRAM-to-CRAM splits the budget between routing workers (half), an HTSlib
+compression pool shared by all output files (about a third), and HTSlib decoding
+(the rest, capped at eight). The reader, the writers, and the order coordinator
+only move finished blocks and are not counted. Batches are restored to global
+order before writing. Each destination belongs to one writer thread; budgets of
+24 or more use two writers and an order coordinator, and smaller ones combine
+ordering and writing on one thread. Each owner queue is bounded to two batch
+chunks, and a shared batch permit is released only after all shard chunks are
+consumed. `--threads 1` instead reads, routes, compresses, and writes inline on
+the caller thread. Any minimum overcommit is logged explicitly.
 
 ## Completion and QC invariants
 
@@ -286,10 +297,11 @@ returns.
 
 ## Node-local correction safety
 
-Each node independently validates minimum sibling Hamming distance
-`2 * max_mismatches + 1` and builds an exact lookup. Correction indexes are
-precomputed only when the estimated neighborhood fits 1,000,000 entries per node;
-larger neighborhoods use packed Hamming scans over route-local candidates. An error identifies the parent path plus both conflicting IDs.
+Each node independently validates minimum sibling Hamming distance `2 *
+max_mismatches + 1` and builds an exact lookup. Correction indexes are
+precomputed only when the estimated neighborhood fits 1,000,000 entries per
+node; larger neighborhoods use packed Hamming scans over route-local candidates.
+An error identifies the parent path plus both conflicting IDs.
 
 Consequently, close or identical child sequences are allowed in independent
 parent namespaces. They conflict only when both are candidates in the same

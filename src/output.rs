@@ -11,11 +11,6 @@ const MIN_EXPLICIT_CHUNK_SIZE: usize = 32 * 1024;
 const MAX_EXPLICIT_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 const MIN_EXPLICIT_BUFFER_BUDGET: usize = 1024 * 1024;
 
-/// Use one stable output-stream threshold so paired and unassigned outputs are
-/// accounted for without coupling selection to sample count, input layout, or
-/// machine-specific timing.
-pub(crate) const AUTO_BUFFERED_STREAM_THRESHOLD: usize = 384;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputMode {
     Auto,
@@ -62,9 +57,8 @@ pub(crate) fn resolve_output_mode(
         return Err("Expected output stream count must be greater than 0".into());
     }
     Ok(match requested {
-        OutputMode::Auto if expected_streams < AUTO_BUFFERED_STREAM_THRESHOLD => {
-            ResolvedOutputMode::Direct
-        }
+        // Workers shared between routing and compression make buffering at least
+        // as fast as direct output from one stream up.
         OutputMode::Auto => ResolvedOutputMode::Buffered,
         OutputMode::Direct => ResolvedOutputMode::Direct,
         OutputMode::Buffered => ResolvedOutputMode::Buffered,
@@ -781,19 +775,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_uses_the_exact_stream_threshold() {
-        assert_eq!(
-            resolve_output_mode(OutputMode::Auto, AUTO_BUFFERED_STREAM_THRESHOLD - 1),
-            Ok(ResolvedOutputMode::Direct)
-        );
-        assert_eq!(
-            resolve_output_mode(OutputMode::Auto, AUTO_BUFFERED_STREAM_THRESHOLD),
-            Ok(ResolvedOutputMode::Buffered)
-        );
-        assert_eq!(
-            resolve_output_mode(OutputMode::Auto, AUTO_BUFFERED_STREAM_THRESHOLD + 1),
-            Ok(ResolvedOutputMode::Buffered)
-        );
+    fn auto_mode_buffers_any_number_of_streams() {
+        for streams in [1, 2, 383, 384, 3_000] {
+            assert_eq!(
+                resolve_output_mode(OutputMode::Auto, streams),
+                Ok(ResolvedOutputMode::Buffered)
+            );
+        }
+        assert!(resolve_output_mode(OutputMode::Auto, 0).is_err());
     }
 
     #[test]

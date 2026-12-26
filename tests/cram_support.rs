@@ -976,3 +976,113 @@ fn duplicate_removal_agrees_for_serial_parallel_and_native_cram() {
         }
     }
 }
+
+#[test]
+fn cram_blocks_match_single_thread_output_across_block_boundaries() {
+    let test = TestDir::new("cram-blocks");
+    let (barcodes, samples) = resources(&test);
+    // More than two 1,024-fragment blocks, with a different length for each read.
+    let sequence = |index: usize, mate: usize| {
+        let prefix: &[u8] = match index % 5 {
+            0 => b"GGGGTT",
+            1 => b"TTTTTT",
+            _ => b"ACGTAA",
+        };
+        let mut seq = if mate == 0 {
+            prefix.to_vec()
+        } else {
+            Vec::new()
+        };
+        // Every eighth template repeats, so duplicate removal has work to do.
+        let seed = if index % 8 == 7 { 0 } else { index };
+        let mut state = seed as u64 * 2 + mate as u64 + 1;
+        let bases = (0..7 + index % 14).map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            b"ACGTN"[(state >> 33) as usize % 5]
+        });
+        seq.extend(bases);
+        seq
+    };
+    for mode in [ReadMode::Single, ReadMode::Paired] {
+        let paired = mode == ReadMode::Paired;
+        let mut records = Vec::new();
+        for index in 0..2_600usize {
+            let name = format!("read{index}");
+            let mut add = |flags, mate| {
+                let seq = sequence(index, mate);
+                let qual = (0..seq.len())
+                    .map(|offset| ((index + offset * 5) % 42) as u8)
+                    .collect::<Vec<_>>();
+                records.push(record(name.as_bytes(), flags, &seq, &qual));
+            };
+            match (paired, index % 11) {
+                (false, _) => add(SINGLE_UNMAPPED, 0),
+                (true, 3) => add(PAIRED_R1_UNMAPPED, 0),
+                (true, 4) => add(PAIRED_R2_UNMAPPED, 1),
+                (true, 5..=7) => {
+                    add(PAIRED_R2_UNMAPPED, 1);
+                    add(PAIRED_R1_UNMAPPED, 0);
+                }
+                (true, _) => {
+                    add(PAIRED_R1_UNMAPPED, 0);
+                    add(PAIRED_R2_UNMAPPED, 1);
+                }
+            }
+        }
+        let input = test.child(&format!("input-{paired}.cram"));
+        write_cram(&input, &header(paired), &records);
+
+        for case in ["default", "statistics", "dedup", "length-filter"] {
+            let run = |threads: usize, output_mode: OutputMode| {
+                let out = test.child(&format!("{paired}-{case}-{threads}-{output_mode:?}"));
+                let mut options = args(
+                    input.clone(),
+                    out.clone(),
+                    barcodes.clone(),
+                    samples.clone(),
+                    mode,
+                    OutputFormat::Fastq,
+                );
+                options.output_mode = output_mode;
+                options.fastq_stats = case == "statistics";
+                match case {
+                    "dedup" => {
+                        options.preprocessing.fastp.dedup = true;
+                        options.preprocessing.fastp.duplication_memory_mib = 1;
+                    }
+                    "length-filter" => options.preprocessing.min_length = Some(12),
+                    _ => {}
+                }
+                plexless::demux::run_with_threads(options, threads).unwrap();
+                let mut files = std::fs::read_dir(&out)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .map(|path| {
+                        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                        let text = if name.ends_with(".gz") {
+                            read_gzip_text(&path)
+                        } else {
+                            std::fs::read_to_string(&path).unwrap()
+                        };
+                        (name, text)
+                    })
+                    .collect::<Vec<_>>();
+                files.sort();
+                files
+            };
+            let expected = run(1, OutputMode::Direct);
+            let written = |name: &str| expected.iter().any(|(_, text)| text.contains(name));
+            assert!(written("@read2597\n"));
+            // Repeats read7 with the same barcode and length.
+            assert_eq!(written("@read567\n"), case != "dedup");
+            for threads in [2, 4, 12] {
+                for output_mode in [OutputMode::Auto, OutputMode::Direct] {
+                    assert!(
+                        run(threads, output_mode) == expected,
+                        "paired={paired} case={case} threads={threads} mode={output_mode:?}"
+                    );
+                }
+            }
+        }
+    }
+}

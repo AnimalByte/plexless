@@ -90,12 +90,27 @@ processing and reports the required, soft, and hard values. Plexless never
 lowers an existing limit. On platforms without Unix resource limits, a
 conservative 256-writer preflight applies.
 
-CRAM writer memory is approximately linear in the number of populated output
-files. On the qualification host, actual Plexless runs with four records per
-sample peaked at about 152 MiB for 384 outputs, 291 MiB for 750, and 575 MiB for
-1,500. The 1,500-output case finalized in 0.113 seconds and passed independent
-`samtools quickcheck`; workloads with substantially more outputs should budget
-memory accordingly.
+CRAM writer memory grows with the number of populated output files, because each
+one fills its own container before compressing it. Containers hold 2,000 records
+for up to 128 output files and shrink to 500 at 512 or more. The size depends
+only on the number of files, not on the machine or `--threads`. Files are about
+1% larger than with HTSlib's default of 10,000 records, and about 2% larger at
+500.
+
+Reads were spread evenly over the samples in these runs at 24 threads:
+
+| Samples | Read pairs | Peak memory | Before shared compression |
+| ---: | ---: | ---: | ---: |
+| 4 | 0.9 million | 0.3 GiB | 0.2 GiB |
+| 768 | 6 million | 1.7 GiB | 4.2 GiB |
+| 1,500 | 3 million | 3.1 GiB | 3.7 GiB |
+
+With 90% of 2 million read pairs in one of 768 samples, the peak was 0.9 GiB,
+against 0.7 GiB before.
+
+Workloads with substantially more outputs should budget memory accordingly.
+Higher compression levels need more, because containers then wait for a
+compression thread: 1,500 samples peaked at 3.7 GiB at level 9.
 
 Normal production execution does not reopen or decode completed outputs.
 Success requires every record write to return successfully, every writer to
@@ -124,32 +139,36 @@ forcing FASTQ compression back to the system-zlib backend.
 
 For CRAM input, `--threads` is the global staged-pipeline budget. Plexless calls
 rust-htslib `Reader::set_threads(N)`; HTSlib defines `N` as extra background
-decoder workers in addition to the calling reader. FASTQ output assigns one
-quarter of budgets of four or more to CRAM decoding, capped at eight decoder
-workers. CRAM output uses no HTSlib background decoder: controlled
-whole-pipeline measurements found inline decode faster. Budgets of eight or
-more use one order coordinator and two destination-owner CRAM writers; smaller
-staged budgets use one combined order/writer thread. Every output file is
-permanently owned by one writer, and the bounded owner queues contain at most
-two batch chunks each. There is no public writer-count setting.
+decoder workers in addition to the calling reader. FASTQ output gives decoding
+one quarter of the budget for single-end reads and about one fifth for paired
+reads, capped at eight.
 
-| `--threads` | Reader | CRAM decode workers | Plexless routing workers | Order coordinator | CRAM writers | Overcommit |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 (inline) | 0 | 0 | 0 | 0 (inline) | 0 |
-| 2 | 1 | 0 | 1 | 0 | 1 | 1 |
-| 4 | 1 | 0 | 2 | 0 | 1 | 0 |
-| 8 | 1 | 0 | 4 | 1 | 2 | 0 |
-| 12 | 1 | 0 | 8 | 1 | 2 | 0 |
-| 16 | 1 | 0 | 12 | 1 | 2 | 0 |
-| 24 | 1 | 0 | 20 | 1 | 2 | 0 |
-| 32 | 1 | 0 | 28 | 1 | 2 | 0 |
-| 64 | 1 | 0 | 60 | 1 | 2 | 0 |
+CRAM output divides the budget between routing workers, a compression pool, and
+decoding. The reader, writers, and order coordinator only move finished blocks,
+so they are not counted. There is no public setting for the split.
 
-Each CRAM writer remains internally single-threaded; no private HTSlib output
-thread pools are created. Two writers improved balanced one-million-event
-throughput, while six and eight lost performance. The advantage narrows when
-80-90% of assigned reads target one sample because that hot file must remain
-single-owner. Packed-base shortcuts remain deferred.
+| `--threads` | Routing workers | Compression threads | CRAM decode workers | Order coordinator | CRAM writers |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | inline | inline | 0 | 0 | inline |
+| 2 | 1 | 1 | 0 | 0 | 1 |
+| 4 | 2 | 2 | 0 | 0 | 1 |
+| 8 | 4 | 3 | 1 | 0 | 1 |
+| 12 | 6 | 4 | 2 | 0 | 1 |
+| 16 | 8 | 6 | 2 | 0 | 1 |
+| 24 | 12 | 8 | 4 | 1 | 2 |
+| 32 | 16 | 11 | 5 | 1 | 2 |
+| 64 | 32 | 24 | 8 | 1 | 2 |
+
+Splits above 24 threads extrapolate from an i7-13700K and have not been measured.
+
+Every output file is permanently owned by one writer, and the bounded owner
+queues contain at most two batch chunks each. All files share one HTSlib thread
+pool. HTSlib limits waiting containers per file rather than in total, so only the
+first 16 files to receive a read get a long queue. The busiest samples are almost
+always among them, which lets one sample holding most of the reads use every
+compression thread, while hundreds of long queues cannot fill memory. When
+processing ends, files are closed in parallel, because closing compresses each
+file's last container.
 
 ## Validation and known limitations
 
@@ -165,5 +184,5 @@ Current limitations are intentional: no aligned input/output, no FASTQ to
 CRAM conversion, no missing qualities, no coordinate-sorted mate collation,
 no CRAM index, linear memory/descriptor growth with output count, and removal
 rather than coordinate rewriting for complex base-modification tags. A
-two-thread CRAM request retains the one-thread staged-pipeline minimum
-overcommit described above.
+two-thread CRAM-to-FASTQ request exceeds its budget by one thread, as the startup
+report shows.

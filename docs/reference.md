@@ -73,8 +73,8 @@ in `@HD` with `SO:queryname` or `GO:query`. See the complete
 | --- | ---: | --- |
 | `-o`, `--output <DIR>` | Required | Output directory. Plexless creates it if absent; an existing directory must be empty. |
 | `--compression-level <0-9>` | `2` | Compression level for output FASTQ gzip streams or CRAM files. Lower levels generally favor throughput. |
-| `--output-mode <MODE>` | `auto` | `auto`, `direct`, or `buffered`. Auto selects direct below 384 expected streams and buffered at 384 or more. |
-| `--output-chunk-size <SIZE>` | `auto` | Buffered-mode target for uncompressed bytes per gzip member. For FASTQ input, auto uses the qualified 32 KiB target. Explicit values must be 32 KiB–64 MiB and no larger than the buffer budget. |
+| `--output-mode <MODE>` | `auto` | `auto`, `direct`, or `buffered`. Auto selects buffered. Does not apply to CRAM output. |
+| `--output-chunk-size <SIZE>` | `auto` | Buffered-mode target for uncompressed bytes per gzip member. Auto uses 32 KiB, or 128 KiB–1 MiB for CRAM input with `--threads 1`. Explicit values must be 32 KiB–64 MiB and no larger than the buffer budget. |
 | `--output-buffer-memory <SIZE>` | `auto` | Buffered-mode memory budget for active output accumulators. Explicit values must be at least 1 MiB and no more than half of currently available memory. |
 | `--max-open-files <N>` | adaptive | FASTQ: positive override for the bounded writer cache. CRAM: must be at least the simultaneous destination count; CRAM writers cannot be reopened for append. |
 
@@ -164,7 +164,7 @@ FASTQ to CRAM and aligned CRAM input/output are not supported.
 
 ### Explicit output tuning
 
-Auto mode needs no tuning. To force the low-coordination path for a small run:
+Auto mode needs no tuning. To force the direct path, for example to compare it:
 
 ```bash
 plexless --threads 8 demux [INPUT AND ROUTING OPTIONS] \
@@ -373,14 +373,14 @@ pieces.
 - Sample-sheet rows must contain complete paths; partial paths are unsupported
 - Ambiguity stops traversal; path-aware rescue is not yet implemented
 - Paired resynchronization lookahead: 1,024 records
-- Buffered FASTQ-input gzip chunk target: 32 KiB uncompressed
-- CRAM-to-FASTQ automatic gzip chunk target: 128 KiB–1 MiB uncompressed
+- Automatic gzip chunk target: 32 KiB uncompressed; 128 KiB–1 MiB for CRAM input with `--threads 1`
 - Automatic output buffer budget: 25% of available memory, capped at 2 GiB
-- Automatic output mode: direct below 384 streams; buffered at 384 or more
+- Automatic output mode: buffered
 - Automatic output writer cache: expected streams, capped at 256 and the safe descriptor limit
 - CRAM input: unmapped records only; missing sequence or quality is rejected
 - Paired CRAM: authoritative queryname grouping and at most one primary R1/R2 per QNAME
 - CRAM output: all potentially populated files remain open; descriptor limits are preflighted and writer memory scales approximately linearly with output count
+- CRAM output containers: up to 2,000 records, shrinking to 500 as the number of output files grows from 128 to 512
 
 Startup validation covers read-structure and `(rc)` syntax, required barcode
 sets, barcode bases and logical lengths, duplicate IDs and complete paths,

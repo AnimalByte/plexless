@@ -107,3 +107,50 @@ fn parallel_single_end_matches_serial_and_preserves_order_across_batches() {
         }
     }
 }
+
+/// Whole blocks and one-item-per-read batches must produce the same output, and
+/// a read limit must hold when it ends inside a block.
+#[test]
+fn single_end_blocks_match_per_read_batches_and_respect_read_limits() {
+    let test = TestDir::new("parallel-single-blocks");
+    let barcodes = test.write("barcodes.tsv", "Set\tID\tSequence\nA\tA01\tACGT\n");
+    let samples = test.write("samples.tsv", "Sample\tA\nsample_1\tA01\n");
+    let record = |index: usize| {
+        let insert: String = (0..8)
+            .map(|digit| char::from(b"ACGT"[(index >> (2 * digit)) & 3]))
+            .collect();
+        (insert, "I".repeat(14))
+    };
+    let mut fastq = String::new();
+    for index in 0..3_000usize {
+        let (insert, quality) = record(index);
+        fastq.push_str(&format!("@read{index}\nACGTAA{insert}\n+\n{quality}\n"));
+    }
+    let reads = test.write("reads.fastq", &fastq);
+
+    for (limit, kept) in [(0u64, 3_000usize), (1, 1), (1_024, 1_024), (1_500, 1_500)] {
+        let expected: String = (0..kept)
+            .map(|index| {
+                let (insert, quality) = record(index);
+                format!("@read{index}\n{insert}\n+\n{}\n", &quality[6..])
+            })
+            .collect();
+        // Duplicate evaluation visits reads in input order, one item per read.
+        for per_read in [false, true] {
+            let output = test.child(&format!("limit-{limit}-per-read-{per_read}"));
+            let mut args = make_args(
+                reads.clone(),
+                barcodes.clone(),
+                samples.clone(),
+                output.clone(),
+            );
+            args.preprocessing.fastp.reads_to_process = limit;
+            args.preprocessing.fastp.evaluate_duplication = per_read;
+            plexless::demux::run_with_threads(args, 4).unwrap();
+            assert!(
+                read_gzip_text(&output.join("sample_1.fastq.gz")) == expected,
+                "wrong output for limit {limit}, per-read items {per_read}"
+            );
+        }
+    }
+}

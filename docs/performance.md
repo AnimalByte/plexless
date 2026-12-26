@@ -1,9 +1,7 @@
 # Performance and tuning
 
 Plexless is designed to scale with highly multiplexed sequencing runs. In
-`--output-mode auto`, it uses the low-coordination direct path below 384
-expected FASTQ output streams and the batch-owned buffered pipeline at 384
-streams or more.
+`--output-mode auto`, FASTQ output always uses the batch-owned buffered pipeline.
 
 The table below reports median wall time from three repetitions of a synthetic
 10-million-fragment demultiplexing benchmark on an Intel Core i7-13700K desktop
@@ -51,20 +49,32 @@ cost of paired overlap, at any thread count and needs no tuning.
 The compiled routing representation is immutable and shared without hot-path
 locks.
 
-`--output-mode auto` selects `direct` below 384 expected output streams and
-`buffered` at 384 or more. A stream is one sample/mate FASTQ, so 192 paired-end
-samples are 384 streams; enabled unassigned outputs are included. Startup logs
-the requested and selected mode. In parallel runs, `direct` compresses each
-batch's populated sample buffers with low coordination overhead; one-thread
-runs write through bounded, long-lived gzip writers instead. `buffered`
-accumulates records across input batches, then parallel-compresses larger
-per-output chunks; this avoids pathological gzip fragmentation at high
+`--output-mode auto` selects `buffered` for all FASTQ output. On an Intel Core
+i7-13700K with four samples it was 1.3 to 3.5 times as fast as `direct` for
+gzipped FASTQ input at 1 to 24 threads. For CRAM input it was 1.2 to 2 times as
+fast up to 8 threads and within 4% from 12. More samples favor `buffered`
+further. Its files are up to 2% larger with only a few samples or one thread.
+
+Gzipped FASTQ is decompressed by the parser threads up to 9 threads for
+single-end input and 25 for paired input. Larger budgets decode each file in
+parallel, which is faster only when there are threads to spare because it costs
+more CPU time in total. Parallel decoding of paired input has not been
+benchmarked: the test machine has 24 threads.
+
+Startup logs the requested and selected mode. In parallel runs, `direct`
+compresses each batch's populated sample buffers with low coordination overhead;
+one-thread runs write through bounded, long-lived gzip writers instead.
+`buffered` accumulates records across input batches, then parallel-compresses
+larger per-output chunks; this avoids pathological gzip fragmentation at high
 multiplexing. Either mode can be forced for diagnostics or unusual workloads.
 
 For FASTQ input, buffered mode copies parser records once into immutable,
 batch-owned byte blocks and routes compact checked descriptors into one ordered
-accumulator. Trimming is represented by offsets, and records are serialized
+accumulator. CRAM input joins the same pipeline once workers have unpacked it.
+Trimming is represented by offsets, and records are serialized
 directly into their destination buffers without per-record output allocation.
+Single-end input is read by one thread, which limits throughput once enough
+workers are available, so its blocks go to the workers whole.
 The default target is 32 KiB of uncompressed FASTQ per gzip member. One bounded
 ready-job reservoir feeds the shared workers' zlib-rs compression; completed
 members may finish out of order, but per-output sequence IDs preserve original
@@ -76,8 +86,7 @@ it bounds buffered throughput once enough shared workers are available.
 The accumulator memory budget is a pressure limit, not a preallocation. Auto
 sizing reserves a conservative part of currently available memory, capped at
 2 GiB. Bounded queues and compression credits apply backpressure throughout the
-pipeline. CRAM-to-FASTQ retains its separately qualified chunk and scheduling
-policy.
+pipeline.
 
 Buffering overrides apply to buffered mode and accept binary byte suffixes such
 as `256K`, `512MiB`, and `2G`.
@@ -91,16 +100,27 @@ with 64 descriptors reserved on Linux. Other platforms use the conservative
 256-file cap. Evicted outputs are safely reopened for append.
 
 CRAM input uses rust-htslib/HTSlib background decode workers within the same
-global budget. For FASTQ output, budgets of four or more assign approximately
-one quarter to CRAM decode (capped at eight). CRAM output keeps HTSlib decoding
-inline because controlled measurements found that background decoding reduced
-whole-pipeline throughput. At budgets of eight or more, an ordered coordinator
-dispatches to two destination-owner writer threads; each output CRAM belongs to
-exactly one writer for the entire run. Smaller staged budgets use one combined
-order/writer thread. The remaining budget goes to Plexless routing workers and
-the exact allocation is logged. At a budget of one, the caller thread reads,
-routes, and writes inline. A budget of two reports its one-thread minimum stage
-overcommit.
+global budget. One thread reads the decoded records, checks them, and copies them
+in packed form; the workers do the rest. CRAM output compresses on an HTSlib
+thread pool shared by all files, so one busy sample can use every compression
+thread. The exact allocation is logged; see the
+[CRAM thread table](cram.md#implementation-and-native-requirements).
+
+These wall times are from the i7-13700K, compared with v0.7.0 before these
+changes. The inputs hold four samples and 937,500 read pairs or 1,000,000
+single-end reads.
+
+| Input and output | Reads | 4 threads | 8 threads | 24 threads |
+| --- | --- | ---: | ---: | ---: |
+| FASTQ.gz to FASTQ.gz | paired | 2.53 to 1.50 s | 1.40 to 0.76 s | 1.13 to 0.48 s |
+| FASTQ.gz to FASTQ.gz | single | 0.65 to 0.48 s | 0.87 to 0.39 s | 0.87 to 0.24 s |
+| CRAM to FASTQ.gz | paired | 5.42 to 1.52 s | 2.73 to 0.77 s | 2.65 to 0.42 s |
+| CRAM to FASTQ.gz | single | 2.07 to 0.75 s | 1.39 to 0.31 s | 1.38 to 0.17 s |
+| CRAM to CRAM | paired | 5.63 to 1.44 s | 4.28 to 0.77 s | 4.25 to 0.48 s |
+| CRAM to CRAM | single | 3.08 to 0.67 s | 2.47 to 0.48 s | 2.41 to 0.22 s |
+
+The reads are synthetic, and input and output were in memory. Slower storage
+narrows the difference.
 
 Unlike concatenated gzip, CRAM output is not reopened for append. Plexless
 preflights all possible output writers plus a 64-descriptor reserve before
