@@ -16,19 +16,17 @@ sudo dnf install clang clang-devel gcc make pkgconf-pkg-config zlib-devel
 sudo pacman -S base-devel clang pkgconf zlib
 ```
 
-## Install from crates.io
+## Install with Cargo
 
-Install the version available on crates.io and verify the CLI:
+Build and install the release from its GitHub tag, then verify the CLI:
 
 ```bash
-cargo install plexless
+cargo install --git https://github.com/AnimalByte/plexless --tag v0.8.0 --locked plexless
 plexless --help
 ```
 
-`cargo install plexless` installs only the `plexless` executable into Cargo's
-binary directory, normally `$HOME/.cargo/bin`.
-GitHub releases and crates.io are published separately. For the v0.7.0 features,
-use the GitHub binary or build the v0.7.0 source tag below.
+This installs only the `plexless` executable into Cargo's binary directory,
+normally `$HOME/.cargo/bin`. Plexless is not published on crates.io.
 
 ## Download a prebuilt binary
 
@@ -45,7 +43,7 @@ install -m 0755 \
 plexless --help
 ```
 
-The v0.7.0 Linux x86-64 binary is built on Ubuntu 22.04 and requires glibc 2.35
+The v0.8.0 Linux x86-64 binary is built on Ubuntu 22.04 and requires glibc 2.35
 or newer and the zlib runtime library (`zlib1g` on Ubuntu/Debian and `zlib` on
 Fedora/Arch). It is dynamically linked. Other platforms can build from source.
 The release also provides the raw executable, `SHA256SUMS`, and an archive-specific
@@ -60,7 +58,7 @@ Clone the public repository and build an optimized binary:
 ```bash
 git clone https://github.com/AnimalByte/plexless.git
 cd plexless
-git checkout v0.7.0
+git checkout v0.8.0
 cargo build --release
 ```
 
