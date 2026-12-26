@@ -15,7 +15,8 @@ use flate2::write::GzEncoder;
 use crate::barcodes::BarcodeCatalog;
 use crate::cli::{DemuxArgs, OutputFormat, ReadMode};
 use crate::cram::{
-    CramInputItem, CramOutputItem, CramOwnedRecord, CramWriterManager, output_target_shard,
+    CramFragment, CramOutput, CramOutputBlock, CramOwnedRecord, CramWriterManager, MetadataStats,
+    PackedReadBlock, output_target_shard,
 };
 use crate::demux::{DemuxCounts, core_read_id, print_summary, write_fastq_stats};
 use crate::input::{InputFiles, InputSource};
@@ -45,6 +46,9 @@ const BATCH_SIZE: usize = 1024;
 const QUEUE_DEPTH_PER_WORKER: usize = 2;
 const MAX_QUEUED_BATCHES: usize = 32;
 const BUFFERED_TELEMETRY_ENV: &str = "PLEXLESS_VALIDATION_BUFFERED_TELEMETRY";
+/// Limits on the records waiting for CRAM compression.
+const MIN_CRAM_ENCODE_MEMORY: usize = 256 * 1024 * 1024;
+const MAX_CRAM_ENCODE_MEMORY: usize = 2 * 1024 * 1024 * 1024;
 const FASTQ_READY_QUEUE_FACTOR: usize = 8;
 const FASTQ_CREDIT_FACTOR: usize = 8;
 const FASTQ_BLOCK_QUEUE: usize = 2;
@@ -970,7 +974,7 @@ struct SharedState {
     write_unassigned: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct OwnedFastqRecord {
     pub(crate) id: Vec<u8>,
     pub(crate) seq: Vec<u8>,
@@ -1161,6 +1165,10 @@ enum WorkItem {
         record: OwnedFastqRecord,
     },
     BatchSingle(BatchFastqRecordRef),
+    /// Every record of one batch-owned block, in order, as single-end reads.
+    SingleBlock {
+        block: u32,
+    },
     BatchPair {
         r1: BatchFastqRecordRef,
         r2: BatchFastqRecordRef,
@@ -1169,16 +1177,9 @@ enum WorkItem {
         mate: OutputMate,
         record: BatchFastqRecordRef,
     },
-    CramSingle(CramOwnedRecord),
-    CramPair {
-        r1: CramOwnedRecord,
-        r2: CramOwnedRecord,
-        r1_first: bool,
-    },
-    CramOrphan {
-        mate: OutputMate,
-        record: CramOwnedRecord,
-    },
+    /// CRAM reads, unpacked by the worker that receives them. `duplicates` has
+    /// an entry for each fragment in the block, or none.
+    CramBlock(Box<PackedReadBlock>),
 }
 
 #[derive(Debug)]
@@ -1188,6 +1189,50 @@ struct WorkBatch {
     fastq_backings: Vec<Arc<FastqReadBlock>>,
     permit: PermitGuard,
     duplicates: Vec<bool>,
+}
+
+impl WorkBatch {
+    /// Replaces a packed CRAM block with items the FASTQ routes understand.
+    ///
+    /// `referenced` items borrow from one shared block, as buffered FASTQ input
+    /// does. Direct output needs records that own their bytes.
+    fn unpack_cram(mut self, referenced: bool) -> Result<Self, String> {
+        let [WorkItem::CramBlock(packed)] = self.items.as_slice() else {
+            return Ok(self);
+        };
+        let fragments = packed.fragments().iter();
+        let items = if referenced {
+            let mut builder = FastqReadBlockBuilder::new()?;
+            packed.unpack(|name, bases, qualities| builder.push(name, bases, qualities))?;
+            self.fastq_backings.push(builder.finish()?);
+            let reference = |record| BatchFastqRecordRef { block: 0, record };
+            fragments
+                .map(|&fragment| match fragment {
+                    CramFragment::Single(record) => WorkItem::BatchSingle(reference(record)),
+                    CramFragment::Pair { r1, r2, .. } => WorkItem::BatchPair {
+                        r1: reference(r1),
+                        r2: reference(r2),
+                    },
+                    CramFragment::Orphan { mate, record } => WorkItem::BatchOrphan {
+                        mate,
+                        record: reference(record),
+                    },
+                })
+                .collect()
+        } else {
+            fragments
+                .map(|&fragment| {
+                    Ok(match fragment.try_map(|record| packed.read(record))? {
+                        CramFragment::Single(record) => WorkItem::Single(record),
+                        CramFragment::Pair { r1, r2, .. } => WorkItem::Pair { r1, r2 },
+                        CramFragment::Orphan { mate, record } => WorkItem::Orphan { mate, record },
+                    })
+                })
+                .collect::<Result<_, String>>()?
+        };
+        self.items = items;
+        Ok(self)
+    }
 }
 
 #[derive(Debug)]
@@ -1233,7 +1278,8 @@ struct AccumulatorResult {
 #[derive(Debug)]
 struct CramProcessedBatch {
     id: u64,
-    outputs: Vec<CramOutputItem>,
+    outputs: CramOutputBlock,
+    metadata: MetadataStats,
     counts: DemuxCounts,
     permit: PermitGuard,
 }
@@ -1411,6 +1457,13 @@ struct BatchSender {
     control: PipelineControl,
 }
 
+fn count_fragment(processed: &mut u64, verbose: bool) {
+    *processed += 1;
+    if verbose && processed.is_multiple_of(1_000_000) {
+        eprintln!("Input fragments processed: {processed}");
+    }
+}
+
 impl BatchSender {
     fn new(
         sender: Sender<WorkBatch>,
@@ -1468,10 +1521,6 @@ impl BatchSender {
                 resolve_batch_record(&self.fastq_backings, *r1)?.seq,
                 Some(resolve_batch_record(&self.fastq_backings, *r2)?.seq),
             )),
-            WorkItem::CramSingle(r) => Some((r.read.seq.as_slice(), None)),
-            WorkItem::CramPair { r1, r2, .. } => {
-                Some((r1.read.seq.as_slice(), Some(r2.read.seq.as_slice())))
-            }
             _ => None,
         };
         let mut duplicate = false;
@@ -1479,14 +1528,15 @@ impl BatchSender {
             if self.limit_reached() {
                 return Ok(());
             }
-            self.processed_fragments += 1;
-            if self.verbose && self.processed_fragments.is_multiple_of(1_000_000) {
-                eprintln!("Input fragments processed: {}", self.processed_fragments);
-            }
+            count_fragment(&mut self.processed_fragments, self.verbose);
             if let Some(catalog) = &mut self.duplicate_catalog {
                 duplicate = catalog.observe(a, b)?;
             }
         }
+        self.enqueue(item, duplicate)
+    }
+
+    fn enqueue(&mut self, item: WorkItem, duplicate: bool) -> Result<(), String> {
         self.duplicates.push(duplicate);
         self.items.push(item);
 
@@ -1534,6 +1584,49 @@ impl BatchSender {
     ) -> Result<(), String> {
         let record = self.reference(backing, record)?;
         self.push(WorkItem::BatchSingle(record))
+    }
+
+    /// Sends one block of single-end reads as its own batch.
+    ///
+    /// One thread reads single-end input, and with enough workers its speed
+    /// limits the whole pipeline. The block therefore travels as a single item
+    /// and workers visit its reads. Duplicate detection and progress messages
+    /// need every read in input order, so they still build one item per read.
+    fn push_single_block(&mut self, block: &Arc<FastqReadBlock>) -> Result<(), String> {
+        if self.needs_each_read() {
+            for record in 0..block.records.len() {
+                self.push_batch_single(
+                    block,
+                    u32::try_from(record).map_err(|_| "FASTQ record index exceeds u32")?,
+                )?;
+            }
+            return Ok(());
+        }
+        self.flush()?;
+        let records =
+            u64::try_from(block.records.len()).map_err(|_| "FASTQ record count overflow")?;
+        self.processed_fragments += records;
+        let block = self.register_fastq_backing(block)?;
+        self.duplicates.push(false);
+        self.items.push(WorkItem::SingleBlock { block });
+        self.flush()
+    }
+
+    /// Duplicate detection and progress messages follow reads in input order.
+    fn needs_each_read(&self) -> bool {
+        self.duplicate_catalog.is_some() || self.verbose
+    }
+
+    /// Sends CRAM reads for a worker to unpack.
+    fn push_cram_block(
+        &mut self,
+        packed: PackedReadBlock,
+        duplicates: Vec<bool>,
+    ) -> Result<(), String> {
+        self.flush()?;
+        self.duplicates = duplicates;
+        self.items.push(WorkItem::CramBlock(Box::new(packed)));
+        self.flush()
     }
 
     fn push_batch_pair(
@@ -1664,39 +1757,35 @@ impl WorkerGate {
 struct AllocationController {
     allocation: Arc<Mutex<AdaptiveAllocation>>,
     parallel_input: ParallelInput,
-    worker_gates: AllocationGates,
+    worker_gate: WorkerGate,
     queue_capacity: usize,
 }
 
-#[derive(Clone)]
-enum AllocationGates {
-    Split(StageGates),
-    Combined(WorkerGate),
-}
-
-#[derive(Clone)]
-struct StageGates {
-    demux: WorkerGate,
-    compression: WorkerGate,
-}
-
-fn split_worker_slots(total: usize) -> (usize, usize) {
-    if total <= 1 {
-        return (1, 1);
-    }
-    let demux = total.div_ceil(3).max(1);
-    (demux, total - demux)
-}
-
-/// Splits buffered FASTQ worker slots into `(shared_workers, accumulators)`.
+/// Plans buffered FASTQ stages as `(shared_workers, accumulators)`.
 ///
 /// Every shared worker can route batches and compress chunks, so the balance
-/// between those stages follows the workload instead of a fixed ratio. One slot
-/// goes to a dedicated accumulator when at least two shared workers remain. The
-/// smallest budgets still run two shared workers, reported as overcommit, since
-/// a single worker would serialize routing and compression.
-fn buffered_fastq_worker_slots(total: usize) -> (usize, usize) {
-    if total >= 3 { (total - 1, 1) } else { (2, 0) }
+/// between those stages follows the workload instead of a fixed ratio. Parsing,
+/// accumulation, ordering, and writing are single threads that together need
+/// about 15% of the CPU time the workers do, or 25% when parsers also decompress
+/// gzip. Small budgets therefore reserve one slot per eight or six threads for
+/// all of them. Larger budgets can fill a core with each parser and with the
+/// accumulator, which caps the reservation. The smallest budgets still run two
+/// shared workers, reported as overcommit, since a single worker would serialize
+/// routing and compression.
+fn buffered_fastq_worker_slots(plan: &ThreadPlan) -> (usize, usize) {
+    let workers = plan
+        .requested_threads
+        .saturating_sub(plan.initial_input_threads)
+        .saturating_sub(plan.cram_decode_threads)
+        .saturating_sub(buffered_serial_stage_slots(plan))
+        .max(2);
+    (workers, usize::from(workers > 2))
+}
+
+fn buffered_serial_stage_slots(plan: &ThreadPlan) -> usize {
+    plan.requested_threads
+        .div_ceil(if plan.inline_gzip { 6 } else { 8 })
+        .min(plan.parser_threads + 1)
 }
 
 fn report_thread_allocation(thread_plan: ThreadPlan, output_mode: ResolvedOutputMode) {
@@ -1713,52 +1802,75 @@ fn report_thread_allocation(thread_plan: ThreadPlan, output_mode: ResolvedOutput
             thread_plan.budget_overcommit,
         ),
         ResolvedOutputMode::Buffered => {
-            let (shared_workers, accumulator) =
-                buffered_fastq_worker_slots(thread_plan.initial_worker_threads);
+            let (shared_workers, accumulator) = buffered_fastq_worker_slots(&thread_plan);
             let coordinator = if accumulator > 0 {
                 "ordered"
             } else {
                 "ordered+accumulator"
             };
-            let overcommit = thread_plan
-                .parser_threads
+            let serial_stage_slots = buffered_serial_stage_slots(&thread_plan);
+            let overcommit = serial_stage_slots
                 .saturating_add(thread_plan.initial_input_threads)
                 .saturating_add(shared_workers)
-                .saturating_add(accumulator)
-                .saturating_sub(thread_plan.requested_threads)
-                .max(thread_plan.budget_overcommit);
+                .saturating_sub(thread_plan.requested_threads);
             eprintln!(
-                "Thread allocation: budget={} fastq-parsing={} input-decompression={} shared-routing-compression={} accumulator={} coordinator={} writer=1 infrastructure-threads=2 overcommit={}",
+                "Thread allocation: budget={} fastq-parsing={} input-decompression={} shared-routing-compression={} accumulator={} coordinator={} writer=1 serial-stage-slots={} overcommit={}",
                 thread_plan.requested_threads,
                 thread_plan.parser_threads,
                 thread_plan.initial_input_threads,
                 shared_workers,
                 accumulator,
                 coordinator,
+                serial_stage_slots,
                 overcommit,
             );
         }
     }
 }
 
-fn report_cram_thread_allocation(thread_plan: ThreadPlan, output_format: OutputFormat) {
+fn report_cram_thread_allocation(
+    thread_plan: ThreadPlan,
+    output_format: OutputFormat,
+    output_mode: ResolvedOutputMode,
+) {
     if thread_plan.requested_threads == 1 {
         eprintln!(
             "CRAM thread allocation: budget=1 inline-reader-routing-writer=1 htslib-decode=0 overcommit=0"
         );
         return;
     }
-    let writer_format = match output_format {
-        OutputFormat::Fastq => "fastq",
-        OutputFormat::Cram => "cram",
-    };
+    if output_format == OutputFormat::Fastq && output_mode == ResolvedOutputMode::Buffered {
+        let (shared_workers, accumulator) = buffered_fastq_worker_slots(&thread_plan);
+        let serial_stage_slots = buffered_serial_stage_slots(&thread_plan);
+        eprintln!(
+            "CRAM thread allocation: budget={} reader=1 htslib-decode={} shared-routing-compression={} accumulator={} fastq-writer=1 serial-stage-slots={} overcommit={}",
+            thread_plan.requested_threads,
+            thread_plan.cram_decode_threads,
+            shared_workers,
+            accumulator,
+            serial_stage_slots,
+            (serial_stage_slots + thread_plan.cram_decode_threads + shared_workers)
+                .saturating_sub(thread_plan.requested_threads),
+        );
+        return;
+    }
+    if output_format == OutputFormat::Cram {
+        eprintln!(
+            "CRAM thread allocation: budget={} reader=1 htslib-decode={} plexless-workers={} htslib-encode={} order-coordinator={} cram-writer={}",
+            thread_plan.requested_threads,
+            thread_plan.cram_decode_threads,
+            thread_plan.initial_worker_threads,
+            thread_plan.cram_encode_threads,
+            thread_plan.cram_order_threads,
+            thread_plan.output_writer_threads,
+        );
+        return;
+    }
     eprintln!(
-        "CRAM thread allocation: budget={} reader=1 htslib-decode={} plexless-workers={} order-coordinator={} {}-writer={} overcommit={}",
+        "CRAM thread allocation: budget={} reader=1 htslib-decode={} plexless-workers={} fastq-writer={} overcommit={}",
         thread_plan.requested_threads,
         thread_plan.cram_decode_threads,
         thread_plan.initial_worker_threads,
-        thread_plan.cram_order_threads,
-        writer_format,
         thread_plan.output_writer_threads,
         thread_plan.budget_overcommit,
     );
@@ -1869,76 +1981,43 @@ fn run_cram_fastq_serial(
     let mut duplicates =
         crate::fastp_runtime::DuplicateCatalog::configured(&args.preprocessing.fastp)?;
 
-    crate::cram::read_items(path, mode, 0, |item| match item {
-        CramInputItem::Single(record) => {
-            let duplicate = duplicates
-                .as_mut()
-                .map(|catalog| catalog.observe(&record.read.seq, None))
-                .transpose()?
-                .unwrap_or(false);
+    crate::cram::read_packed_blocks(path, mode, 0, false, BATCH_SIZE, |packed| {
+        for &fragment in packed.fragments() {
+            let reads = fragment.try_map(|record| packed.read(record))?;
+            let duplicate = observe_cram_fragment(
+                &reads,
+                duplicates.as_mut(),
+                r1_stats.as_mut(),
+                r2_stats.as_mut(),
+            )?;
             counts
                 .preprocessing
                 .set_duplicate(duplicate, args.preprocessing.fastp.dedup);
-            if let Some(stats) = r1_stats.as_mut() {
-                stats.update(&record.read.seq, &record.read.qual)?;
-            }
-            let (target, bounds) = route_single_record(&record.read, &state, &mut counts)?;
-            if let Some(target) = emitted_target(target, state.write_unassigned) {
-                writer.write(target, OutputMate::Single, &record.read, bounds)?;
-            }
-            Ok(())
-        }
-        CramInputItem::Pair { r1, r2, .. } => {
-            let duplicate = duplicates
-                .as_mut()
-                .map(|catalog| catalog.observe(&r1.read.seq, Some(&r2.read.seq)))
-                .transpose()?
-                .unwrap_or(false);
-            counts
-                .preprocessing
-                .set_duplicate(duplicate, args.preprocessing.fastp.dedup);
-            if let Some(stats) = r1_stats.as_mut() {
-                stats.update(&r1.read.seq, &r1.read.qual)?;
-            }
-            if let Some(stats) = r2_stats.as_mut() {
-                stats.update(&r2.read.seq, &r2.read.qual)?;
-            }
-            let (target, r1_bounds, r2_bounds) =
-                route_pair_records(&r1.read, &r2.read, &state, &mut counts)?;
-            if let Some(target) = emitted_target(target, state.write_unassigned) {
-                writer.write(target, OutputMate::R1, &r1.read, r1_bounds)?;
-                writer.write(target, OutputMate::R2, &r2.read, r2_bounds)?;
-            }
-            Ok(())
-        }
-        CramInputItem::Orphan { mate, record } => {
-            match mate {
-                OutputMate::R1 => {
-                    counts.orphan_r1 += 1;
-                    if let Some(stats) = r1_stats.as_mut() {
-                        stats.update(&record.read.seq, &record.read.qual)?;
+            match reads {
+                CramFragment::Single(record) => {
+                    let (target, bounds) = route_single_record(&record, &state, &mut counts)?;
+                    if let Some(target) = emitted_target(target, state.write_unassigned) {
+                        writer.write(target, OutputMate::Single, &record, bounds)?;
                     }
                 }
-                OutputMate::R2 => {
-                    counts.orphan_r2 += 1;
-                    if let Some(stats) = r2_stats.as_mut() {
-                        stats.update(&record.read.seq, &record.read.qual)?;
+                CramFragment::Pair { r1, r2, .. } => {
+                    let (target, r1_bounds, r2_bounds) =
+                        route_pair_records(&r1, &r2, &state, &mut counts)?;
+                    if let Some(target) = emitted_target(target, state.write_unassigned) {
+                        writer.write(target, OutputMate::R1, &r1, r1_bounds)?;
+                        writer.write(target, OutputMate::R2, &r2, r2_bounds)?;
                     }
                 }
-                OutputMate::Single => {
-                    return Err("Internal error: CRAM orphan cannot be single-end".into());
+                CramFragment::Orphan { mate, record } => {
+                    count_cram_orphan(mate, &mut counts)?;
+                    if state.write_unassigned {
+                        let bounds = BiologicalBounds::full(record.seq.len());
+                        writer.write(OutputTarget::Unassigned, mate, &record, bounds)?;
+                    }
                 }
             }
-            if state.write_unassigned {
-                writer.write(
-                    OutputTarget::Unassigned,
-                    mate,
-                    &record.read,
-                    BiologicalBounds::full(record.read.seq.len()),
-                )?;
-            }
-            Ok(())
         }
+        Ok(())
     })?;
 
     let completion = writer.finish()?;
@@ -2002,104 +2081,38 @@ fn run_cram_output_serial(
         args.compression_level,
     )?;
     let run_marker = OutputRunMarker::begin(&output_dir)?;
-    let mut counts = DemuxCounts::default();
     let mut duplicates =
         crate::fastp_runtime::DuplicateCatalog::configured(&args.preprocessing.fastp)?;
     let mut sample_qc = SampleQc::new(samples.samples.len(), paired);
     let mut unassigned_records = 0u64;
     let mut accounted_records = 0u64;
 
-    crate::cram::read_items(path, mode, 0, |input| {
-        let item = match input {
-            CramInputItem::Single(record) => {
-                let duplicate = duplicates
-                    .as_mut()
-                    .map(|catalog| catalog.observe(&record.read.seq, None))
-                    .transpose()?
-                    .unwrap_or(false);
-                counts
-                    .preprocessing
-                    .set_duplicate(duplicate, args.preprocessing.fastp.dedup);
-                if let Some(stats) = r1_stats.as_mut() {
-                    stats.update(&record.read.seq, &record.read.qual)?;
-                }
-                let (target, bounds) = route_single_record(&record.read, &state, &mut counts)?;
-                emitted_target(target, state.write_unassigned).map(|target| {
-                    CramOutputItem::Single {
-                        target,
-                        record,
-                        bounds,
-                    }
-                })
-            }
-            CramInputItem::Pair { r1, r2, r1_first } => {
-                let duplicate = duplicates
-                    .as_mut()
-                    .map(|catalog| catalog.observe(&r1.read.seq, Some(&r2.read.seq)))
-                    .transpose()?
-                    .unwrap_or(false);
-                counts
-                    .preprocessing
-                    .set_duplicate(duplicate, args.preprocessing.fastp.dedup);
-
-                if let Some(stats) = r1_stats.as_mut() {
-                    stats.update(&r1.read.seq, &r1.read.qual)?;
-                }
-                if let Some(stats) = r2_stats.as_mut() {
-                    stats.update(&r2.read.seq, &r2.read.qual)?;
-                }
-                let (target, r1_bounds, r2_bounds) =
-                    route_pair_records(&r1.read, &r2.read, &state, &mut counts)?;
-                emitted_target(target, state.write_unassigned).map(|target| CramOutputItem::Pair {
-                    target,
-                    r1,
-                    r2,
-                    r1_bounds,
-                    r2_bounds,
-                    r1_first,
-                })
-            }
-            CramInputItem::Orphan { mate, record } => {
-                match mate {
-                    OutputMate::R1 => {
-                        counts.orphan_r1 += 1;
-                        if let Some(stats) = r1_stats.as_mut() {
-                            stats.update(&record.read.seq, &record.read.qual)?;
-                        }
-                    }
-                    OutputMate::R2 => {
-                        counts.orphan_r2 += 1;
-                        if let Some(stats) = r2_stats.as_mut() {
-                            stats.update(&record.read.seq, &record.read.qual)?;
-                        }
-                    }
-                    OutputMate::Single => {
-                        return Err("Internal error: CRAM orphan cannot be single-end".into());
-                    }
-                }
-                state.write_unassigned.then_some(CramOutputItem::Orphan {
-                    target: OutputTarget::Unassigned,
-                    mate,
-                    record,
-                })
-            }
-        };
-
-        if let Some(item) = item {
-            let observation = describe_cram_output(&item)?;
-            writer.write(item)?;
-            accounted_records = accounted_records
-                .checked_add(
-                    u64::try_from(observation.records.len())
-                        .map_err(|_| "CRAM output record count overflow")?,
-                )
-                .ok_or("CRAM output record count overflow")?;
-            observe_cram_output(observation, &mut sample_qc, &mut unassigned_records)?;
+    let observes_reads = duplicates.is_some() || r1_stats.is_some();
+    let mut router = CramRouter::default();
+    crate::cram::read_packed_blocks(path, mode, 0, true, BATCH_SIZE, |packed| {
+        for &fragment in packed.fragments() {
+            let duplicate = observes_reads
+                && observe_cram_fragment(
+                    &fragment.try_map(|record| packed.read(record))?,
+                    duplicates.as_mut(),
+                    r1_stats.as_mut(),
+                    r2_stats.as_mut(),
+                )?;
+            router.route(&packed, fragment, duplicate, &state)?;
         }
+        for output in router.outputs.outputs() {
+            writer.write(&router.outputs, output)?;
+            accounted_records += 1;
+            observe_cram_output(output, &mut sample_qc, &mut unassigned_records)?;
+        }
+        router.outputs.clear();
         Ok(())
     })?;
+    let CramRouter {
+        counts, metadata, ..
+    } = router;
 
-    let (metadata, records, output_bytes, writer_finalization_time) = writer.finish()?;
+    let (records, output_bytes, writer_finalization_time) = writer.finish()?;
     if records != accounted_records {
         return Err(format!(
             "CRAM write-path reconciliation failed: {records} successful record writes but {accounted_records} accounted output records"
@@ -2134,38 +2147,8 @@ fn run_cram_output_serial(
     Ok(())
 }
 
-impl StageGates {
-    fn new(total: usize, control: PipelineControl) -> Self {
-        let (demux, compression) = split_worker_slots(total);
-        Self {
-            demux: WorkerGate::new(demux, control.clone()),
-            compression: WorkerGate::new(compression, control),
-        }
-    }
-
-    fn set_total(&self, total: usize) -> Result<(), String> {
-        let (demux, compression) = split_worker_slots(total);
-        self.demux.set_limit(demux)?;
-        self.compression.set_limit(compression)
-    }
-}
-
 impl AllocationController {
-    fn new_split(
-        allocation: AdaptiveAllocation,
-        parallel_input: ParallelInput,
-        stage_gates: StageGates,
-        queue_capacity: usize,
-    ) -> Self {
-        Self {
-            allocation: Arc::new(Mutex::new(allocation)),
-            parallel_input,
-            worker_gates: AllocationGates::Split(stage_gates),
-            queue_capacity,
-        }
-    }
-
-    fn new_combined(
+    fn new(
         allocation: AdaptiveAllocation,
         parallel_input: ParallelInput,
         worker_gate: WorkerGate,
@@ -2174,7 +2157,7 @@ impl AllocationController {
         Self {
             allocation: Arc::new(Mutex::new(allocation)),
             parallel_input,
-            worker_gates: AllocationGates::Combined(worker_gate),
+            worker_gate,
             queue_capacity,
         }
     }
@@ -2196,20 +2179,13 @@ impl AllocationController {
     fn apply(&self, previous: AllocationSnapshot, next: AllocationSnapshot) -> Result<(), String> {
         if next.input_threads < previous.input_threads {
             self.parallel_input.set_worker_limit(next.input_threads)?;
-            self.set_worker_total(next.worker_threads)?;
+            self.worker_gate.set_limit(next.worker_threads)?;
         } else {
-            self.set_worker_total(next.worker_threads)?;
+            self.worker_gate.set_limit(next.worker_threads)?;
             self.parallel_input.set_worker_limit(next.input_threads)?;
         }
 
         Ok(())
-    }
-
-    fn set_worker_total(&self, workers: usize) -> Result<(), String> {
-        match &self.worker_gates {
-            AllocationGates::Split(gates) => gates.set_total(workers),
-            AllocationGates::Combined(gate) => gate.set_limit(workers),
-        }
     }
 }
 
@@ -2234,9 +2210,13 @@ fn run_pipeline(
     let paired = input.is_paired();
     let has_gzip = input.has_gzip()?;
     let thread_plan = match &input {
-        InputSource::Fastq(_) => ThreadPlan::new(threads, paired, has_gzip)?,
+        InputSource::Fastq(files) => {
+            // Interleaved pairs arrive in one file, read by one thread.
+            let two_files = matches!(files, InputFiles::Paired { .. });
+            ThreadPlan::new(threads, two_files, has_gzip)?
+        }
         InputSource::Cram { output_format, .. } => {
-            ThreadPlan::for_cram(threads, *output_format == OutputFormat::Cram)?
+            ThreadPlan::for_cram(threads, paired, *output_format == OutputFormat::Cram)?
         }
     };
     if let InputSource::Cram { path, mode, .. } = &input {
@@ -2318,7 +2298,7 @@ fn run_pipeline(
                 );
             }
         }
-        report_cram_thread_allocation(thread_plan, input.output_format());
+        report_cram_thread_allocation(thread_plan, input.output_format(), output_mode);
     }
     let max_open_files = if input.output_format() == OutputFormat::Fastq {
         resolve_max_open_files(expected_streams, args.max_open_files)?
@@ -2376,7 +2356,6 @@ fn run_pipeline(
     parallel_input.phred64 = args.preprocessing.fastp.phred64;
     parallel_input.read_limit = args.preprocessing.fastp.reads_to_process;
     let worker_threads = thread_plan.initial_worker_threads;
-    let worker_headroom = thread_plan.worker_headroom;
 
     if input.output_format() == OutputFormat::Cram {
         return run_cram_output_parallel(
@@ -2409,22 +2388,12 @@ fn run_pipeline(
     }
 
     let available_memory = available_memory_bytes().unwrap_or(512 * 1024 * 1024);
-    let input_is_fastq = matches!(&input, InputSource::Fastq(_));
-    let output_policy = if input_is_fastq {
-        calculate_fastq_output_buffer_policy(
-            expected_streams,
-            available_memory,
-            args.output_chunk_size.explicit_bytes(),
-            args.output_buffer_memory.explicit_bytes(),
-        )?
-    } else {
-        calculate_output_buffer_policy(
-            expected_streams,
-            available_memory,
-            args.output_chunk_size.explicit_bytes(),
-            args.output_buffer_memory.explicit_bytes(),
-        )?
-    };
+    let output_policy = calculate_fastq_output_buffer_policy(
+        expected_streams,
+        available_memory,
+        args.output_chunk_size.explicit_bytes(),
+        args.output_buffer_memory.explicit_bytes(),
+    )?;
     eprintln!(
         "Output buffering: streams={} chunk={} bytes budget={} bytes max-open-files={}",
         output_policy.expected_streams,
@@ -2449,27 +2418,12 @@ fn run_pipeline(
         .checked_mul(QUEUE_DEPTH_PER_WORKER)
         .ok_or("Worker queue capacity overflow")?
         .clamp(1, MAX_QUEUED_BATCHES);
-    // Buffered FASTQ shares its workers between routing and compression, whose
-    // relative cost depends on the workload (paired overlap alone multiplies
-    // routing cost several times). CRAM-to-FASTQ retains its established split.
-    let (shared_workers, dedicated_accumulator) = if input_is_fastq {
-        let (shared, accumulators) = buffered_fastq_worker_slots(worker_threads);
-        (shared, accumulators > 0)
-    } else {
-        (0, false)
-    };
-    let ready_queue_factor = if input_is_fastq {
-        FASTQ_READY_QUEUE_FACTOR
-    } else {
-        1
-    };
-    let credit_factor = if input_is_fastq {
-        FASTQ_CREDIT_FACTOR
-    } else {
-        1
-    };
+    // Workers share routing and compression, whose relative cost depends on the
+    // workload (paired overlap alone multiplies routing cost several times).
+    let (shared_workers, accumulators) = buffered_fastq_worker_slots(&thread_plan);
+    let dedicated_accumulator = accumulators > 0;
     let compression_queue_capacity = queue_capacity
-        .checked_mul(ready_queue_factor)
+        .checked_mul(FASTQ_READY_QUEUE_FACTOR)
         .ok_or("Compression-ready queue capacity overflow")?;
 
     let (work_tx, work_rx) = bounded::<WorkBatch>(queue_capacity);
@@ -2479,11 +2433,7 @@ fn run_pipeline(
     // A shared worker must never block on the result queue: aggregation may be
     // waiting for that same worker to compress. Every queued result owns a batch
     // permit, so one slot per permit means the send always has room.
-    let result_queue_capacity = if shared_workers > 0 {
-        batch_outstanding_limit
-    } else {
-        queue_capacity
-    };
+    let result_queue_capacity = batch_outstanding_limit;
     let (result_tx, result_rx) = bounded::<ProcessedBatch>(result_queue_capacity);
     let (batch_permit_tx, batch_permit_rx) = bounded::<()>(batch_outstanding_limit);
     for _ in 0..batch_outstanding_limit {
@@ -2500,7 +2450,7 @@ fn run_pipeline(
         output_policy.memory_budget,
     )?;
     let outstanding_limit = base_outstanding_limit
-        .checked_mul(credit_factor)
+        .checked_mul(FASTQ_CREDIT_FACTOR)
         .ok_or("Outstanding compression credit limit overflow")?
         .min((output_policy.memory_budget / output_policy.chunk_size).max(1));
     let (permit_tx, permit_rx) = bounded::<()>(outstanding_limit);
@@ -2509,30 +2459,9 @@ fn run_pipeline(
             .send(())
             .map_err(|_| "Could not initialize compression permits")?;
     }
-    if input_is_fastq {
-        eprintln!(
-            "Buffered FASTQ reservoir: ready-queue={} compression-credits={}",
-            compression_queue_capacity, outstanding_limit,
-        );
-    }
-    let (demux_headroom, compression_headroom) = if shared_workers > 0 {
-        (0, 0)
-    } else {
-        split_worker_slots(worker_headroom)
-    };
-    let stage_gates = StageGates::new(worker_threads, control.clone());
-    let allocation_controller = if shared_workers > 0 {
-        None
-    } else {
-        thread_plan.adaptive_allocation().map(|allocation| {
-            AllocationController::new_split(
-                allocation,
-                parallel_input.clone(),
-                stage_gates.clone(),
-                queue_capacity,
-            )
-        })
-    };
+    eprintln!(
+        "Buffered FASTQ reservoir: ready-queue={compression_queue_capacity} compression-credits={outstanding_limit}",
+    );
     let accumulator = if !dedicated_accumulator {
         Some(OutputAccumulator::new(
             output_layout,
@@ -2550,7 +2479,7 @@ fn run_pipeline(
             outstanding_limit,
             output_policy.memory_budget,
             expected_streams,
-            shared_workers + compression_headroom,
+            shared_workers,
         ))
     } else {
         None
@@ -2573,32 +2502,6 @@ fn run_pipeline(
                     )
                 })
             });
-
-            let mut compression_handles = Vec::with_capacity(compression_headroom);
-            for worker_index in 0..compression_headroom {
-                let receiver = compression_rx.clone();
-                let sender = compressed_tx.clone();
-                let gate = stage_gates.compression.clone();
-                let worker_control = control.clone();
-                let worker_telemetry = buffered_telemetry.clone();
-                compression_handles.push(scope.spawn(move || {
-                    stage_boundary(
-                        &worker_control,
-                        &format!("Compression worker {worker_index}"),
-                        || {
-                            compression_loop(
-                                worker_index,
-                                &receiver,
-                                &sender,
-                                compression_level,
-                                gate,
-                                &worker_control,
-                                worker_telemetry.as_deref(),
-                            )
-                        },
-                    )
-                }));
-            }
 
             let mut shared_handles = Vec::with_capacity(shared_workers);
             for worker_index in 0..shared_workers {
@@ -2668,48 +2571,11 @@ fn run_pipeline(
                 })
             });
 
-            let mut worker_handles = Vec::with_capacity(demux_headroom);
-            for worker_index in 0..demux_headroom {
-                let worker_rx = work_rx.clone();
-                let worker_tx = result_tx.clone();
-                let worker_state = &state;
-                let gate = stage_gates.demux.clone();
-                let worker_control = control.clone();
-                let worker_telemetry = buffered_telemetry.clone();
-                worker_handles.push(scope.spawn(move || {
-                    stage_boundary(
-                        &worker_control,
-                        &format!("Routing worker {worker_index}"),
-                        || {
-                            worker_loop(
-                                worker_index,
-                                &worker_rx,
-                                &worker_tx,
-                                worker_state,
-                                gate,
-                                &worker_control,
-                                worker_telemetry.as_deref(),
-                            )
-                        },
-                    )
-                }));
-            }
             drop(work_rx);
             drop(result_tx);
 
-            let mut batcher = match allocation_controller {
-                Some(controller) => BatchSender::with_allocation_controller(
-                    work_tx,
-                    batch_permit_rx,
-                    batch_permit_tx,
-                    control.clone(),
-                    controller,
-                ),
-                None => {
-                    BatchSender::new(work_tx, batch_permit_rx, batch_permit_tx, control.clone())
-                }
-            };
-
+            let mut batcher =
+                BatchSender::new(work_tx, batch_permit_rx, batch_permit_tx, control.clone());
             batcher.configure(&args.preprocessing.fastp)?;
             let producer_result = stage_boundary(&control, "Input producer", || match &input {
                 InputSource::Fastq(InputFiles::Interleaved(path)) => produce_interleaved(
@@ -2755,24 +2621,6 @@ fn run_pipeline(
                 }
             };
 
-            let gate_result = if control.is_cancelled() {
-                Err(control.root_error())
-            } else {
-                stage_boundary(&control, "Worker gate finalization", || {
-                    stage_gates.set_total(worker_headroom)
-                })
-            };
-
-            let mut worker_results = Vec::with_capacity(worker_handles.len());
-            for handle in worker_handles {
-                worker_results.push(match handle.join() {
-                    Ok(result) => result,
-                    Err(payload) => Err(control.fail(format!(
-                        "Routing worker boundary panicked: {}",
-                        panic_payload(payload)
-                    ))),
-                });
-            }
             let aggregation_result = match aggregator_handle.join() {
                 Ok(result) => result,
                 Err(payload) => Err(control.fail(format!(
@@ -2780,16 +2628,6 @@ fn run_pipeline(
                     panic_payload(payload)
                 ))),
             };
-            let mut compression_results = Vec::with_capacity(compression_handles.len());
-            for handle in compression_handles {
-                compression_results.push(match handle.join() {
-                    Ok(result) => result,
-                    Err(payload) => Err(control.fail(format!(
-                        "Compression worker boundary panicked: {}",
-                        panic_payload(payload)
-                    ))),
-                });
-            }
             let mut shared_results = Vec::with_capacity(shared_handles.len());
             for handle in shared_handles {
                 shared_results.push(match handle.join() {
@@ -2811,16 +2649,9 @@ fn run_pipeline(
             if let Some(error) = control.first_error() {
                 return Err(error);
             }
-            for result in worker_results {
-                result?;
-            }
-            for result in compression_results {
-                result?;
-            }
             for result in shared_results {
                 result?;
             }
-            gate_result?;
             let aggregation = aggregation_result?;
             let writer_result = writer_result?;
             let expected_batches = batches_sent?;
@@ -2942,7 +2773,7 @@ fn run_direct_parallel(
     }
     let worker_gate = WorkerGate::new(worker_threads, control.clone());
     let allocation_controller = thread_plan.adaptive_allocation().map(|allocation| {
-        AllocationController::new_combined(
+        AllocationController::new(
             allocation,
             parallel_input.clone(),
             worker_gate.clone(),
@@ -3162,6 +2993,8 @@ fn run_cram_output_parallel(
     };
     let header = crate::cram::inspect(path, mode)?;
     let output_dir = args.output.clone();
+    let encode_memory = (available_memory_bytes().unwrap_or_default() / 8)
+        .clamp(MIN_CRAM_ENCODE_MEMORY, MAX_CRAM_ENCODE_MEMORY);
     let mut writers = CramWriterManager::new_shards(
         args.output.clone(),
         &samples,
@@ -3170,6 +3003,8 @@ fn run_cram_output_parallel(
         args.max_open_files,
         args.compression_level,
         thread_plan.output_writer_threads,
+        (thread_plan.cram_encode_threads > 0)
+            .then_some((thread_plan.cram_encode_threads, encode_memory)),
     )?;
     let run_marker = OutputRunMarker::begin(&output_dir)?;
     let worker_threads = thread_plan.initial_worker_threads;
@@ -3359,7 +3194,7 @@ struct CramAggregationResult {
     sample_qc: SampleQc,
     batches: u64,
     unassigned_records: u64,
-    metadata: crate::cram::MetadataStats,
+    metadata: MetadataStats,
     records: u64,
     output_bytes: u64,
     writer_finalization_time: Duration,
@@ -3368,19 +3203,20 @@ struct CramAggregationResult {
 #[derive(Debug)]
 struct CramDispatchResult {
     counts: DemuxCounts,
+    metadata: MetadataStats,
     batches: u64,
 }
 
 struct CramWriteChunk {
     dispatch_id: u64,
-    outputs: Vec<CramOutputItem>,
+    block: Arc<CramOutputBlock>,
+    outputs: Vec<CramOutput>,
     _permit: Arc<PermitGuard>,
 }
 
 struct CramWriterShardResult {
     sample_qc: SampleQc,
     unassigned_records: u64,
-    metadata: crate::cram::MetadataStats,
     records: u64,
     output_bytes: u64,
     writer_finalization_time: Duration,
@@ -3425,72 +3261,94 @@ fn process_cram_batch(batch: WorkBatch, state: &SharedState) -> Result<CramProce
     if !fastq_backings.is_empty() {
         return Err("Internal error: FASTQ backing storage reached CRAM output adapter".into());
     }
-    let mut outputs = Vec::with_capacity(items.len());
-    let mut counts = DemuxCounts::default();
-    for (item_index, item) in items.into_iter().enumerate() {
-        counts.preprocessing.set_duplicate(
-            duplicates.get(item_index).copied().unwrap_or(false),
-            state.preprocessing.options.fastp.dedup,
-        );
-        match item {
-            WorkItem::CramSingle(record) => {
-                let route = route_single_record(&record.read, state, &mut counts)?;
-                if let Some(target) = emitted_target(route.0, state.write_unassigned) {
-                    outputs.push(CramOutputItem::Single {
-                        target,
-                        record,
-                        bounds: route.1,
-                    });
-                }
-            }
-            WorkItem::CramPair { r1, r2, r1_first } => {
-                let (target, r1_bounds, r2_bounds) =
-                    route_pair_records(&r1.read, &r2.read, state, &mut counts)?;
-                if let Some(target) = emitted_target(target, state.write_unassigned) {
-                    outputs.push(CramOutputItem::Pair {
-                        target,
-                        r1,
-                        r2,
-                        r1_bounds,
-                        r2_bounds,
-                        r1_first,
-                    });
-                }
-            }
-            WorkItem::CramOrphan { mate, record } => {
-                match mate {
-                    OutputMate::R1 => counts.orphan_r1 += 1,
-                    OutputMate::R2 => counts.orphan_r2 += 1,
-                    OutputMate::Single => {
-                        return Err(
-                            "Internal error: paired CRAM orphan cannot be single-end".into()
-                        );
-                    }
-                }
-                if state.write_unassigned {
-                    outputs.push(CramOutputItem::Orphan {
-                        target: OutputTarget::Unassigned,
-                        mate,
-                        record,
-                    });
-                }
-            }
-            WorkItem::Single(_)
-            | WorkItem::Pair { .. }
-            | WorkItem::Orphan { .. }
-            | WorkItem::BatchSingle(_)
-            | WorkItem::BatchPair { .. }
-            | WorkItem::BatchOrphan { .. } => {
-                return Err("Internal error: FASTQ work reached CRAM output adapter".into());
-            }
-        }
+    let [WorkItem::CramBlock(packed)] = items.as_slice() else {
+        return Err("Internal error: FASTQ work reached CRAM output adapter".into());
+    };
+    let mut router = CramRouter::default();
+    for (index, &fragment) in packed.fragments().iter().enumerate() {
+        let duplicate = duplicates.get(index).copied().unwrap_or(false);
+        router.route(packed, fragment, duplicate, state)?;
     }
     Ok(CramProcessedBatch {
         id,
-        outputs,
-        counts,
+        outputs: router.outputs,
+        metadata: router.metadata,
+        counts: router.counts,
         permit,
     })
+}
+
+/// Routes CRAM reads and collects the finished records for CRAM output.
+#[derive(Default)]
+struct CramRouter {
+    r1: CramOwnedRecord,
+    r2: CramOwnedRecord,
+    counts: DemuxCounts,
+    metadata: MetadataStats,
+    outputs: CramOutputBlock,
+}
+
+impl CramRouter {
+    fn route(
+        &mut self,
+        packed: &PackedReadBlock,
+        fragment: CramFragment<u32>,
+        duplicate: bool,
+        state: &SharedState,
+    ) -> Result<(), String> {
+        let Self {
+            r1,
+            r2,
+            counts,
+            metadata,
+            outputs,
+        } = self;
+        counts
+            .preprocessing
+            .set_duplicate(duplicate, state.preprocessing.options.fastp.dedup);
+        match fragment {
+            CramFragment::Single(record) => {
+                packed.load(record, r1)?;
+                let (target, bounds) = route_single_record(&r1.read, state, counts)?;
+                if let Some(target) = emitted_target(target, state.write_unassigned) {
+                    outputs.push_read(target, OutputMate::Single, r1, bounds, metadata)?;
+                }
+            }
+            CramFragment::Pair {
+                r1: r1_index,
+                r2: r2_index,
+                r1_first,
+            } => {
+                packed.load(r1_index, r1)?;
+                packed.load(r2_index, r2)?;
+                let (target, r1_bounds, r2_bounds) =
+                    route_pair_records(&r1.read, &r2.read, state, counts)?;
+                if let Some(target) = emitted_target(target, state.write_unassigned) {
+                    outputs.push_pair(target, r1, r2, r1_bounds, r2_bounds, r1_first, metadata)?;
+                }
+            }
+            CramFragment::Orphan { mate, record } => {
+                count_cram_orphan(mate, counts)?;
+                if state.write_unassigned {
+                    packed.load(record, r1)?;
+                    let bounds = BiologicalBounds::full(r1.read.seq.len());
+                    outputs.push_read(OutputTarget::Unassigned, mate, r1, bounds, metadata)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn count_cram_orphan(mate: OutputMate, counts: &mut DemuxCounts) -> Result<(), String> {
+    match mate {
+        OutputMate::R1 => counts.orphan_r1 += 1,
+        OutputMate::R2 => counts.orphan_r2 += 1,
+        OutputMate::Single => {
+            return Err("Internal error: CRAM orphan cannot be single-end".into());
+        }
+    }
+    Ok(())
 }
 
 fn cram_writer_loop(
@@ -3506,22 +3364,18 @@ fn cram_writer_loop(
     let mut sample_qc = SampleQc::new(sample_count, paired);
     let mut unassigned_records = 0u64;
     let mut accounted_records = 0u64;
+    let mut metadata = MetadataStats::default();
     while let Some(batch) = recv_or_cancel(receiver, control)? {
         if batch.id < next_batch_id || pending.insert(batch.id, batch).is_some() {
             return Err("Duplicate or stale CRAM batch ID".into());
         }
         while let Some(batch) = pending.remove(&next_batch_id) {
-            for item in batch.outputs {
-                let observation = describe_cram_output(&item)?;
-                writer.write(item)?;
-                accounted_records = accounted_records
-                    .checked_add(
-                        u64::try_from(observation.records.len())
-                            .map_err(|_| "CRAM output record count overflow")?,
-                    )
-                    .ok_or("CRAM output record count overflow")?;
-                observe_cram_output(observation, &mut sample_qc, &mut unassigned_records)?;
+            for output in batch.outputs.outputs() {
+                writer.write(&batch.outputs, output)?;
+                accounted_records += 1;
+                observe_cram_output(output, &mut sample_qc, &mut unassigned_records)?;
             }
+            metadata.merge(batch.metadata)?;
             counts.merge(&batch.counts);
             drop(batch.permit);
             next_batch_id = next_batch_id
@@ -3534,7 +3388,7 @@ fn cram_writer_loop(
             "CRAM output ended with a missing batch before batch {next_batch_id}"
         ));
     }
-    let (metadata, records, output_bytes, writer_finalization_time) = writer.finish()?;
+    let (records, output_bytes, writer_finalization_time) = writer.finish()?;
     if records != accounted_records {
         return Err(format!(
             "CRAM write-path reconciliation failed: {records} successful record writes but {accounted_records} accounted output records"
@@ -3617,7 +3471,6 @@ fn cram_sharded_writer_loop(
         let dispatch = dispatch_result?;
         let mut sample_qc = SampleQc::new(sample_count, paired);
         let mut unassigned_records = 0u64;
-        let mut metadata = crate::cram::MetadataStats::default();
         let mut records = 0u64;
         let mut output_bytes = 0u64;
         let mut writer_finalization_time = Duration::ZERO;
@@ -3627,7 +3480,6 @@ fn cram_sharded_writer_loop(
             unassigned_records = unassigned_records
                 .checked_add(result.unassigned_records)
                 .ok_or("Unassigned CRAM record count overflow")?;
-            metadata.merge(result.metadata)?;
             records = records
                 .checked_add(result.records)
                 .ok_or("CRAM output record count overflow")?;
@@ -3643,7 +3495,7 @@ fn cram_sharded_writer_loop(
             sample_qc,
             batches: dispatch.batches,
             unassigned_records,
-            metadata,
+            metadata: dispatch.metadata,
             records,
             output_bytes,
             writer_finalization_time,
@@ -3663,6 +3515,7 @@ fn cram_dispatch_loop(
     let mut next_batch_id = 0u64;
     let mut next_dispatch_id = 0u64;
     let mut counts = DemuxCounts::default();
+    let mut metadata = MetadataStats::default();
     while let Some(batch) = recv_or_cancel(receiver, control)? {
         if batch.id < next_batch_id || pending.insert(batch.id, batch).is_some() {
             return Err("Duplicate or stale CRAM batch ID".into());
@@ -3670,27 +3523,30 @@ fn cram_dispatch_loop(
         while let Some(batch) = pending.remove(&next_batch_id) {
             let CramProcessedBatch {
                 outputs,
+                metadata: batch_metadata,
                 counts: batch_counts,
                 permit,
                 ..
             } = batch;
             let permit = Arc::new(permit);
             let mut shard_outputs = (0..writer_count).map(|_| Vec::new()).collect::<Vec<_>>();
-            for item in outputs {
+            for output in outputs.outputs() {
                 let shard = output_target_shard(
-                    item.target(),
+                    output.target,
                     sample_count,
                     write_unassigned,
                     writer_count,
                 )?;
-                shard_outputs[shard].push(item);
+                shard_outputs[shard].push(*output);
             }
+            let block = Arc::new(outputs);
             for (shard_index, outputs) in shard_outputs.into_iter().enumerate() {
                 if outputs.is_empty() {
                     continue;
                 }
                 let chunk = CramWriteChunk {
                     dispatch_id: next_dispatch_id,
+                    block: Arc::clone(&block),
                     outputs,
                     _permit: Arc::clone(&permit),
                 };
@@ -3706,6 +3562,7 @@ fn cram_dispatch_loop(
             }
             drop(permit);
             counts.merge(&batch_counts);
+            metadata.merge(batch_metadata)?;
             next_batch_id = next_batch_id
                 .checked_add(1)
                 .ok_or("CRAM batch ID overflow")?;
@@ -3719,6 +3576,7 @@ fn cram_dispatch_loop(
     drop(senders);
     Ok(CramDispatchResult {
         counts,
+        metadata,
         batches: next_batch_id,
     })
 }
@@ -3744,16 +3602,10 @@ fn cram_writer_shard_loop(
                 ),
                 || {
                     inject_test_failure("cram-writer-shard", chunk.dispatch_id)?;
-                    for item in chunk.outputs {
-                        let observation = describe_cram_output(&item)?;
-                        writer.write(item)?;
-                        accounted_records = accounted_records
-                            .checked_add(
-                                u64::try_from(observation.records.len())
-                                    .map_err(|_| "CRAM output record count overflow")?,
-                            )
-                            .ok_or("CRAM output record count overflow")?;
-                        observe_cram_output(observation, &mut sample_qc, &mut unassigned_records)?;
+                    for output in &chunk.outputs {
+                        writer.write(&chunk.block, output)?;
+                        accounted_records += 1;
+                        observe_cram_output(output, &mut sample_qc, &mut unassigned_records)?;
                     }
                     Ok(())
                 },
@@ -3769,7 +3621,7 @@ fn cram_writer_shard_loop(
         }
         return Err(error);
     }
-    let (metadata, records, output_bytes, writer_finalization_time) =
+    let (records, output_bytes, writer_finalization_time) =
         finish_result.map_err(|error| control.fail(error))?;
     if records != accounted_records {
         return Err(control.fail(format!(
@@ -3779,69 +3631,34 @@ fn cram_writer_shard_loop(
     Ok(CramWriterShardResult {
         sample_qc,
         unassigned_records,
-        metadata,
         records,
         output_bytes,
         writer_finalization_time,
     })
 }
 
-struct CramOutputObservation {
-    target: OutputTarget,
-    records: Vec<(OutputMate, usize)>,
-}
-
-fn describe_cram_output(item: &CramOutputItem) -> Result<CramOutputObservation, String> {
-    let records = match item {
-        CramOutputItem::Single { bounds, .. } => vec![(OutputMate::Single, bounds.len())],
-        CramOutputItem::Pair {
-            r1_bounds,
-            r2_bounds,
-            ..
-        } => vec![
-            (OutputMate::R1, r1_bounds.len()),
-            (OutputMate::R2, r2_bounds.len()),
-        ],
-        CramOutputItem::Orphan { mate, record, .. } => {
-            vec![(*mate, record.read.seq.len())]
-        }
-    };
-    Ok(CramOutputObservation {
-        target: item.target(),
-        records,
-    })
-}
-
 fn observe_cram_output(
-    observation: CramOutputObservation,
+    output: &CramOutput,
     sample_qc: &mut SampleQc,
     unassigned_records: &mut u64,
 ) -> Result<(), String> {
-    let CramOutputObservation { target, records } = observation;
-    match target {
+    match output.target {
         OutputTarget::Merged { .. } | OutputTarget::Auxiliary { .. } => {
-            return Err("Extra FASTQ streams cannot enter CRAM observations".into());
+            Err("Extra FASTQ streams cannot enter CRAM observations".into())
         }
-        OutputTarget::Sample { sample_id } => {
-            for (mate, bases) in records {
-                sample_qc.observe_output(
-                    sample_id,
-                    mate,
-                    1,
-                    u64::try_from(bases).map_err(|_| "Read length overflow")?,
-                )?;
-            }
-        }
+        OutputTarget::Sample { sample_id } => sample_qc.observe_output(
+            sample_id,
+            output.mate,
+            1,
+            u64::try_from(output.bases).map_err(|_| "Read length overflow")?,
+        ),
         OutputTarget::Unassigned => {
             *unassigned_records = unassigned_records
-                .checked_add(
-                    u64::try_from(records.len())
-                        .map_err(|_| "Unassigned CRAM record count overflow")?,
-                )
+                .checked_add(1)
                 .ok_or("Unassigned CRAM record count overflow")?;
+            Ok(())
         }
     }
-    Ok(())
 }
 
 fn direct_worker_loop(
@@ -3883,7 +3700,7 @@ fn process_direct_batch(
     state: &SharedState,
     compression_level: u32,
 ) -> Result<DirectProcessedBatch, String> {
-    let processed = process_batch(batch, state)?;
+    let processed = process_batch(batch.unpack_cram(false)?, state)?;
     let ProcessedBatch {
         id,
         outputs,
@@ -4020,24 +3837,6 @@ fn direct_writer_loop(
     ))
 }
 
-fn worker_loop(
-    worker_index: usize,
-    receiver: &Receiver<WorkBatch>,
-    sender: &Sender<ProcessedBatch>,
-    state: &SharedState,
-    gate: WorkerGate,
-    control: &PipelineControl,
-    telemetry: Option<&BufferedTelemetry>,
-) -> Result<(), String> {
-    loop {
-        gate.wait_until_active(worker_index)?;
-        let Some(batch) = recv_or_cancel(receiver, control)? else {
-            return Ok(());
-        };
-        route_batch(worker_index, batch, sender, state, control, telemetry)?;
-    }
-}
-
 fn route_batch(
     worker_index: usize,
     batch: WorkBatch,
@@ -4052,7 +3851,7 @@ fn route_batch(
         &format!("Routing worker {worker_index} while processing batch {batch_id}"),
         || {
             inject_test_failure("routing-worker", batch_id)?;
-            process_batch(batch, state)
+            process_batch(batch.unpack_cram(true)?, state)
         },
     )?;
     let send_started = telemetry.map(|_| Instant::now());
@@ -4171,6 +3970,37 @@ fn shared_worker_loop(
     }
 }
 
+fn process_batch_single(
+    record: BatchFastqRecordRef,
+    fastq_backings: &[Arc<FastqReadBlock>],
+    state: &SharedState,
+    buffers: &mut BatchBuffers,
+    counts: &mut DemuxCounts,
+    referenced_outputs: &mut Vec<ReferencedOutput>,
+) -> Result<(), String> {
+    let view = resolve_batch_record(fastq_backings, record)?;
+    if state.preprocessing.options.fastp.needs_owned() {
+        return process_single_record(
+            OwnedFastqRecord::new(view.id, view.seq, view.qual),
+            state,
+            buffers,
+            counts,
+        );
+    }
+    let (target, bounds) = route_single_parts(view.seq, view.qual, state, counts, true)?;
+    if let Some(target) = emitted_target(target, state.write_unassigned) {
+        referenced_outputs.push(ReferencedOutput {
+            key: OutputKey {
+                target,
+                mate: OutputMate::Single,
+            },
+            record,
+            bounds,
+        });
+    }
+    Ok(())
+}
+
 fn process_batch(batch: WorkBatch, state: &SharedState) -> Result<ProcessedBatch, String> {
     let WorkBatch {
         id,
@@ -4213,28 +4043,38 @@ fn process_batch(batch: WorkBatch, state: &SharedState) -> Result<ProcessedBatch
                     )?;
                 }
             }
-            WorkItem::BatchSingle(record) => {
-                let view = resolve_batch_record(&fastq_backings, record)?;
-                if state.preprocessing.options.fastp.needs_owned() {
-                    process_single_record(
-                        OwnedFastqRecord::new(view.id, view.seq, view.qual),
+            WorkItem::BatchSingle(record) => process_batch_single(
+                record,
+                &fastq_backings,
+                state,
+                &mut buffers,
+                &mut counts,
+                &mut referenced_outputs,
+            )?,
+            WorkItem::SingleBlock { block } => {
+                let records = usize::try_from(block)
+                    .ok()
+                    .and_then(|block| fastq_backings.get(block))
+                    .ok_or("FASTQ batch references a missing block")?
+                    .records
+                    .len();
+                referenced_outputs.reserve(records);
+                for record in 0..records {
+                    counts
+                        .preprocessing
+                        .set_duplicate(false, state.preprocessing.options.fastp.dedup);
+                    process_batch_single(
+                        BatchFastqRecordRef {
+                            block,
+                            record: u32::try_from(record)
+                                .map_err(|_| "FASTQ record index exceeds u32")?,
+                        },
+                        &fastq_backings,
                         state,
                         &mut buffers,
                         &mut counts,
+                        &mut referenced_outputs,
                     )?;
-                    continue;
-                }
-                let (target, bounds) =
-                    route_single_parts(view.seq, view.qual, state, &mut counts, true)?;
-                if let Some(target) = emitted_target(target, state.write_unassigned) {
-                    referenced_outputs.push(ReferencedOutput {
-                        key: OutputKey {
-                            target,
-                            mate: OutputMate::Single,
-                        },
-                        record,
-                        bounds,
-                    });
                 }
             }
             WorkItem::BatchPair { r1, r2 } => {
@@ -4299,7 +4139,7 @@ fn process_batch(batch: WorkBatch, state: &SharedState) -> Result<ProcessedBatch
                     });
                 }
             }
-            WorkItem::CramSingle(_) | WorkItem::CramPair { .. } | WorkItem::CramOrphan { .. } => {
+            WorkItem::CramBlock(_) => {
                 return Err("Internal error: CRAM work reached FASTQ output adapter".into());
             }
         }
@@ -5464,45 +5304,6 @@ fn send_compression_jobs(
     Ok(())
 }
 
-fn compression_loop(
-    worker_index: usize,
-    receiver: &Receiver<QueuedCompressionJob>,
-    sender: &Sender<CompressedChunk>,
-    compression_level: u32,
-    gate: WorkerGate,
-    control: &PipelineControl,
-    telemetry: Option<&BufferedTelemetry>,
-) -> Result<(), String> {
-    loop {
-        gate.wait_until_active(worker_index)?;
-        let receive_started = telemetry.map(|_| Instant::now());
-        let Some(queued) = recv_or_cancel(receiver, control)? else {
-            if let Some(telemetry) = telemetry {
-                telemetry.workers[worker_index].receive_wait_ns.fetch_add(
-                    elapsed_ns(receive_started.expect("telemetry start must exist")),
-                    Ordering::Relaxed,
-                );
-            }
-            return Ok(());
-        };
-        if let Some(telemetry) = telemetry {
-            telemetry.workers[worker_index].receive_wait_ns.fetch_add(
-                elapsed_ns(receive_started.expect("telemetry start must exist")),
-                Ordering::Relaxed,
-            );
-            BufferedTelemetry::observe_queue(&telemetry.compression_queue, receiver.len());
-        }
-        compress_queued_job(
-            worker_index,
-            queued,
-            sender,
-            compression_level,
-            control,
-            telemetry,
-        )?;
-    }
-}
-
 fn compress_queued_job(
     worker_index: usize,
     queued: QueuedCompressionJob,
@@ -5810,68 +5611,76 @@ fn print_chunk_summary(uncompressed_bytes: u64, writer: &WriterResult) {
     );
 }
 
+/// Reads CRAM and leaves unpacking to the workers.
+#[allow(clippy::too_many_arguments)]
 fn produce_cram(
     path: &Path,
     mode: ReadMode,
     decode_threads: usize,
-    preserve_metadata: bool,
+    keep_tags: bool,
     batcher: &mut BatchSender,
     mut r1_stats: Option<&mut MateQcStats>,
     mut r2_stats: Option<&mut MateQcStats>,
 ) -> Result<(), String> {
-    crate::cram::read_items(path, mode, decode_threads, |item| match item {
-        CramInputItem::Single(record) => {
-            if let Some(stats) = r1_stats.as_deref_mut() {
-                stats.update(&record.read.seq, &record.read.qual)?;
-            }
-            if preserve_metadata {
-                batcher.push(WorkItem::CramSingle(record))
-            } else {
-                batcher.push(WorkItem::Single(record.read))
-            }
-        }
-        CramInputItem::Pair { r1, r2, r1_first } => {
-            if let Some(stats) = r1_stats.as_deref_mut() {
-                stats.update(&r1.read.seq, &r1.read.qual)?;
-            }
-            if let Some(stats) = r2_stats.as_deref_mut() {
-                stats.update(&r2.read.seq, &r2.read.qual)?;
-            }
-            if preserve_metadata {
-                batcher.push(WorkItem::CramPair { r1, r2, r1_first })
-            } else {
-                batcher.push(WorkItem::Pair {
-                    r1: r1.read,
-                    r2: r2.read,
-                })
-            }
-        }
-        CramInputItem::Orphan { mate, record } => {
-            match mate {
-                OutputMate::R1 => {
-                    if let Some(stats) = r1_stats.as_deref_mut() {
-                        stats.update(&record.read.seq, &record.read.qual)?;
+    let observes_reads = batcher.needs_each_read() || r1_stats.is_some();
+    crate::cram::read_packed_blocks(
+        path,
+        mode,
+        decode_threads,
+        keep_tags,
+        BATCH_SIZE,
+        |packed| {
+            let mut duplicates = Vec::new();
+            if observes_reads {
+                for &fragment in packed.fragments() {
+                    if !matches!(fragment, CramFragment::Orphan { .. }) {
+                        count_fragment(&mut batcher.processed_fragments, batcher.verbose);
                     }
-                }
-                OutputMate::R2 => {
-                    if let Some(stats) = r2_stats.as_deref_mut() {
-                        stats.update(&record.read.seq, &record.read.qual)?;
-                    }
-                }
-                OutputMate::Single => {
-                    return Err("Internal error: CRAM orphan cannot be single-end".into());
+                    duplicates.push(observe_cram_fragment(
+                        &fragment.try_map(|record| packed.read(record))?,
+                        batcher.duplicate_catalog.as_mut(),
+                        r1_stats.as_deref_mut(),
+                        r2_stats.as_deref_mut(),
+                    )?);
                 }
             }
-            if preserve_metadata {
-                batcher.push(WorkItem::CramOrphan { mate, record })
-            } else {
-                batcher.push(WorkItem::Orphan {
-                    mate,
-                    record: record.read,
-                })
-            }
+            batcher.push_cram_block(packed, duplicates)
+        },
+    )
+}
+
+/// Does the work that follows reads in input order: duplicate detection and
+/// input statistics. Returns whether this read or pair is a duplicate.
+fn observe_cram_fragment(
+    reads: &CramFragment<OwnedFastqRecord>,
+    duplicates: Option<&mut crate::fastp_runtime::DuplicateCatalog>,
+    r1_stats: Option<&mut MateQcStats>,
+    r2_stats: Option<&mut MateQcStats>,
+) -> Result<bool, String> {
+    let (r1, r2) = match reads {
+        CramFragment::Single(record)
+        | CramFragment::Orphan {
+            mate: OutputMate::Single | OutputMate::R1,
+            record,
+        } => (Some(record), None),
+        CramFragment::Pair { r1, r2, .. } => (Some(r1), Some(r2)),
+        CramFragment::Orphan {
+            mate: OutputMate::R2,
+            record,
+        } => (None, Some(record)),
+    };
+    for (read, stats) in [(r1, r1_stats), (r2, r2_stats)] {
+        if let (Some(read), Some(stats)) = (read, stats) {
+            stats.update(&read.seq, &read.qual)?;
         }
-    })
+    }
+    match (duplicates, reads) {
+        (Some(catalog), CramFragment::Single(record)) => catalog.observe(&record.seq, None),
+        (Some(catalog), CramFragment::Pair { r1, r2, .. }) => {
+            catalog.observe(&r1.seq, Some(&r2.seq))
+        }
+        _ => Ok(false),
+    }
 }
 
 fn produce_single(
@@ -6091,24 +5900,12 @@ fn produce_batch_owned_single(
         }
         builder.push(record.id(), seq, qual)?;
         if builder.is_full() {
-            let block = builder.finish()?;
-            for record in 0..block.records.len() {
-                batcher.push_batch_single(
-                    &block,
-                    u32::try_from(record).map_err(|_| "FASTQ record index exceeds u32")?,
-                )?;
-            }
+            batcher.push_single_block(&builder.finish()?)?;
             builder = FastqReadBlockBuilder::new()?;
         }
     }
     if !builder.is_empty() {
-        let block = builder.finish()?;
-        for record in 0..block.records.len() {
-            batcher.push_batch_single(
-                &block,
-                u32::try_from(record).map_err(|_| "FASTQ record index exceeds u32")?,
-            )?;
-        }
+        batcher.push_single_block(&builder.finish()?)?;
     }
     Ok(())
 }
@@ -6926,18 +6723,27 @@ mod tests {
     use flate2::read::MultiGzDecoder;
 
     #[test]
-    fn buffered_fastq_workers_and_accumulator_stay_within_worker_slots() {
-        assert_eq!(buffered_fastq_worker_slots(1), (2, 0));
-        assert_eq!(buffered_fastq_worker_slots(2), (2, 0));
-        assert_eq!(buffered_fastq_worker_slots(3), (2, 1));
-        for threads in [4, 8, 24, 64, 128] {
+    fn buffered_fastq_stages_stay_within_the_thread_budget() {
+        let slots = |threads, paired, has_gzip| {
+            buffered_fastq_worker_slots(&ThreadPlan::new(threads, paired, has_gzip).unwrap())
+        };
+        assert_eq!(slots(1, false, false), (2, 0));
+        assert_eq!(slots(2, true, false), (2, 0));
+        assert_eq!(slots(4, true, false), (3, 1));
+        assert_eq!(slots(8, true, false), (7, 1));
+        assert_eq!(slots(8, true, true), (6, 1));
+        let cram = ThreadPlan::for_cram(24, true, false).unwrap();
+        assert_eq!(cram.cram_decode_threads, 4);
+        assert_eq!(buffered_fastq_worker_slots(&cram), (18, 1));
+        // Every parser and the accumulator can fill a core at this size.
+        assert_eq!(slots(24, false, false), (22, 1));
+        assert_eq!(slots(24, true, false), (21, 1));
+        for threads in 3..=128 {
             for (paired, has_gzip) in [(false, false), (false, true), (true, false), (true, true)] {
                 let plan = ThreadPlan::new(threads, paired, has_gzip).unwrap();
-                let (shared, accumulators) =
-                    buffered_fastq_worker_slots(plan.initial_worker_threads);
-                assert_eq!(shared + accumulators, plan.initial_worker_threads);
+                let (shared, _) = buffered_fastq_worker_slots(&plan);
                 assert_eq!(
-                    plan.parser_threads + plan.initial_input_threads + shared + accumulators,
+                    shared + plan.initial_input_threads + buffered_serial_stage_slots(&plan),
                     threads
                 );
             }
@@ -7155,13 +6961,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_slot_split_keeps_routing_and_parallel_compression_live() {
-        assert_eq!(split_worker_slots(1), (1, 1));
-        assert_eq!(split_worker_slots(2), (1, 1));
-        assert_eq!(split_worker_slots(8), (3, 5));
-    }
-
-    #[test]
     fn fastq_owned_record_layout_did_not_gain_cram_metadata() {
         assert_eq!(
             std::mem::size_of::<OwnedFastqRecord>(),
@@ -7256,26 +7055,16 @@ mod tests {
         assert!(!control.is_cancelled());
     }
 
-    fn test_cram_output(sample_id: u32, id: &[u8]) -> CramOutputItem {
-        CramOutputItem::Single {
-            target: OutputTarget::Sample { sample_id },
-            record: CramOwnedRecord {
-                read: OwnedFastqRecord::new(id, b"A", b"I"),
-                source: Box::new(rust_htslib::bam::Record::new()),
-            },
-            bounds: BiologicalBounds::full(1),
+    fn test_cram_outputs(outputs: &[(OutputTarget, &[u8])]) -> CramOutputBlock {
+        let mut block = CramOutputBlock::default();
+        for (target, name) in outputs {
+            block.push_for_test(*target, name);
         }
+        block
     }
 
-    fn test_unassigned_cram_output(id: &[u8]) -> CramOutputItem {
-        CramOutputItem::Single {
-            target: OutputTarget::Unassigned,
-            record: CramOwnedRecord {
-                read: OwnedFastqRecord::new(id, b"A", b"I"),
-                source: Box::new(rust_htslib::bam::Record::new()),
-            },
-            bounds: BiologicalBounds::full(1),
-        }
+    fn test_sample(sample_id: u32) -> OutputTarget {
+        OutputTarget::Sample { sample_id }
     }
 
     fn cram_chunk_ids(receiver: &Receiver<CramWriteChunk>) -> Vec<(u64, Vec<Vec<u8>>)> {
@@ -7285,11 +7074,7 @@ mod tests {
                 let ids = chunk
                     .outputs
                     .iter()
-                    .map(|item| match item {
-                        CramOutputItem::Single { record, .. }
-                        | CramOutputItem::Orphan { record, .. } => record.read.id.clone(),
-                        CramOutputItem::Pair { r1, .. } => r1.read.id.clone(),
-                    })
+                    .map(|output| chunk.block.name_for_test(output))
                     .collect();
                 (chunk.dispatch_id, ids)
             })
@@ -7305,23 +7090,25 @@ mod tests {
         batch_sender
             .send(CramProcessedBatch {
                 id: 1,
-                outputs: vec![
-                    test_cram_output(1, b"batch1-sample1"),
-                    test_unassigned_cram_output(b"batch1-unassigned"),
-                ],
+                outputs: test_cram_outputs(&[
+                    (test_sample(1), b"batch1-sample1"),
+                    (OutputTarget::Unassigned, b"batch1-unassigned"),
+                ]),
                 counts: DemuxCounts::default(),
+                metadata: MetadataStats::default(),
                 permit: PermitGuard::detached("test CRAM batch"),
             })
             .unwrap();
         batch_sender
             .send(CramProcessedBatch {
                 id: 0,
-                outputs: vec![
-                    test_cram_output(0, b"batch0-sample0-a"),
-                    test_cram_output(1, b"batch0-sample1"),
-                    test_cram_output(0, b"batch0-sample0-b"),
-                ],
+                outputs: test_cram_outputs(&[
+                    (test_sample(0), b"batch0-sample0-a"),
+                    (test_sample(1), b"batch0-sample1"),
+                    (test_sample(0), b"batch0-sample0-b"),
+                ]),
                 counts: DemuxCounts::default(),
+                metadata: MetadataStats::default(),
                 permit: PermitGuard::detached("test CRAM batch"),
             })
             .unwrap();
@@ -7365,8 +7152,9 @@ mod tests {
         batch_sender
             .send(CramProcessedBatch {
                 id: 0,
-                outputs: vec![test_cram_output(0, b"record")],
+                outputs: test_cram_outputs(&[(test_sample(0), b"record")]),
                 counts: DemuxCounts::default(),
+                metadata: MetadataStats::default(),
                 permit: PermitGuard::detached("test CRAM batch"),
             })
             .unwrap();

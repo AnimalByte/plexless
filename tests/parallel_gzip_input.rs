@@ -10,6 +10,9 @@ use plexless::cli::DemuxArgs;
 
 use common::{TestDir, read_gzip_text};
 
+/// Enough threads for both single-end and paired input to decode in parallel.
+const PARALLEL_DECODING_THREADS: usize = 32;
+
 fn write_gzip(test: &TestDir, name: &str, text: &str) -> PathBuf {
     let path = test.child(name);
     let file = fs::File::create(&path).expect("Could not create gzip fixture");
@@ -134,7 +137,7 @@ fn automatic_parallel_gzip_single_end_matches_serial_reference() {
 
     plexless::demux::run_with_threads(
         single_args(reads, barcodes, samples, parallel_output.clone()),
-        8,
+        PARALLEL_DECODING_THREADS,
     )
     .expect("Automatic parallel gzip demultiplexing should succeed");
 
@@ -212,7 +215,7 @@ fn automatic_parallel_gzip_paired_end_preserves_pair_resync() {
 
     plexless::demux::run_with_threads(
         paired_args(r1, r2, barcodes, samples, parallel_output.clone()),
-        8,
+        PARALLEL_DECODING_THREADS,
     )
     .expect("Automatic parallel paired gzip demultiplexing should succeed");
 
@@ -298,9 +301,11 @@ fn automatic_parallel_gzip_rejects_corrupt_footer() {
     fs::write(&reads, compressed).expect("Could not corrupt gzip fixture");
 
     let output = test.child("parallel");
-    let error =
-        plexless::demux::run_with_threads(single_args(reads, barcodes, samples, output.clone()), 8)
-            .expect_err("Corrupt gzip input must fail");
+    let error = plexless::demux::run_with_threads(
+        single_args(reads, barcodes, samples, output.clone()),
+        PARALLEL_DECODING_THREADS,
+    )
+    .expect_err("Corrupt gzip input must fail");
 
     assert!(
         !error.trim().is_empty(),
